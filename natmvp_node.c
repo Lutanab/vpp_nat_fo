@@ -1,0 +1,254 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+#include <natmvp/natmvp.h>
+#include <vnet/feature/feature.h>
+#include <vnet/ip/ip4.h>
+#include <vnet/tcp/tcp_packet.h>
+#include <vnet/udp/udp_packet.h>
+
+typedef enum
+{
+  NATMVP_NEXT_DROP,
+  NATMVP_N_NEXT,
+} natmvp_next_t;
+
+typedef enum
+{
+  NATMVP_ERROR_MALFORMED,
+  NATMVP_ERROR_MISS,
+  NATMVP_ERROR_UNSUPPORTED_PROTO,
+  NATMVP_N_ERROR,
+} natmvp_error_t;
+
+static char *natmvp_error_strings[] = {
+  [NATMVP_ERROR_MALFORMED] = "malformed packet",
+  [NATMVP_ERROR_MISS] = "session miss",
+  [NATMVP_ERROR_UNSUPPORTED_PROTO] = "unsupported L4 protocol",
+};
+
+typedef enum
+{
+  NATMVP_DIRECTION_IN2OUT = 0,
+  NATMVP_DIRECTION_OUT2IN = 1,
+} natmvp_direction_t;
+
+static_always_inline int
+natmvp_get_l4_ports (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
+		     u32 ip4_offset, u16 **src_port, u16 **dst_port,
+		     u16 *udp_checksum)
+{
+  u32 l4_offset;
+  u32 packet_len;
+
+  if (ip4_is_fragment (ip4))
+    return -1;
+
+  l4_offset = (ip4->ip_version_and_header_length & 0x0f) << 2;
+  if (l4_offset < sizeof (*ip4))
+    return -1;
+
+  packet_len = vlib_buffer_length_in_chain (vm, b);
+  if (packet_len < (ip4_offset + sizeof (*ip4)))
+    return -1;
+
+  if (ip4->protocol == IP_PROTOCOL_TCP)
+    {
+      tcp_header_t *tcp;
+      if (packet_len < (ip4_offset + l4_offset + sizeof (*tcp)))
+	return -1;
+      tcp = (tcp_header_t *) (((u8 *) ip4) + l4_offset);
+      *src_port = &tcp->src_port;
+      *dst_port = &tcp->dst_port;
+      *udp_checksum = 0;
+      return 0;
+    }
+  if (ip4->protocol == IP_PROTOCOL_UDP)
+    {
+      udp_header_t *udp;
+      if (packet_len < (ip4_offset + l4_offset + sizeof (*udp)))
+	return -1;
+      udp = (udp_header_t *) (((u8 *) ip4) + l4_offset);
+      *src_port = &udp->src_port;
+      *dst_port = &udp->dst_port;
+      *udp_checksum = udp->checksum;
+      return 0;
+    }
+
+  return 1;
+}
+
+static_always_inline void
+natmvp_fix_checksums (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
+		      u16 old_udp_checksum)
+{
+  ip4->checksum = 0;
+  ip4->checksum = ip4_header_checksum (ip4);
+
+  if (ip4->protocol == IP_PROTOCOL_TCP)
+    {
+      tcp_header_t *tcp = ip4_next_header (ip4);
+      tcp->checksum = 0;
+      tcp->checksum = ip4_tcp_udp_compute_checksum (vm, b, ip4);
+    }
+  else if (ip4->protocol == IP_PROTOCOL_UDP && old_udp_checksum != 0)
+    {
+      udp_header_t *udp = ip4_next_header (ip4);
+      udp->checksum = 0;
+      udp->checksum = ip4_tcp_udp_compute_checksum (vm, b, ip4);
+      if (udp->checksum == 0)
+	udp->checksum = 0xffff;
+    }
+
+  /*
+   * We recalculate checksums in software after NAT rewrite.
+   * Clear offload hints so interface-output won't try to recompute
+   * with potentially stale metadata from the RX path.
+   */
+  vnet_buffer_offload_flags_clear (b, (VNET_BUFFER_OFFLOAD_F_IP_CKSUM |
+				       VNET_BUFFER_OFFLOAD_F_TCP_CKSUM |
+				       VNET_BUFFER_OFFLOAD_F_UDP_CKSUM));
+}
+
+static_always_inline uword
+natmvp_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
+	       natmvp_direction_t direction)
+{
+  u32 *from = vlib_frame_vector_args (frame);
+  u32 n_left = frame->n_vectors;
+  u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
+  f64 now = vlib_time_now (vm);
+
+  vlib_get_buffers (vm, from, bufs, n_left);
+
+  while (n_left > 0)
+    {
+      ip4_header_t *ip4;
+      u32 ip4_offset = 0;
+      u16 *src_port;
+      u16 *dst_port;
+      u16 old_udp_checksum;
+      natmvp_session_t *session = 0;
+      int rv;
+
+      vnet_feature_next_u16 (next, b[0]);
+
+      if (PREDICT_FALSE (b[0]->current_length < (ip4_offset + sizeof (*ip4))))
+	{
+	  b[0]->error = node->errors[NATMVP_ERROR_MALFORMED];
+	  next[0] = NATMVP_NEXT_DROP;
+	  goto next_packet;
+	}
+      ip4 = (ip4_header_t *) (((u8 *) vlib_buffer_get_current (b[0])) +
+			      ip4_offset);
+
+      rv = natmvp_get_l4_ports (vm, b[0], ip4, ip4_offset, &src_port,
+				&dst_port, &old_udp_checksum);
+      if (PREDICT_FALSE (rv < 0))
+	{
+	  b[0]->error = node->errors[NATMVP_ERROR_MALFORMED];
+	  next[0] = NATMVP_NEXT_DROP;
+	  goto next_packet;
+	}
+      if (PREDICT_FALSE (rv > 0))
+	{
+	  b[0]->error = node->errors[NATMVP_ERROR_UNSUPPORTED_PROTO];
+	  next[0] = NATMVP_NEXT_DROP;
+	  goto next_packet;
+	}
+
+      if (direction == NATMVP_DIRECTION_IN2OUT)
+	{
+	  rv = natmvp_get_or_create_outbound (
+	    now, ip4->protocol, ip4->src_address,
+	    clib_net_to_host_u16 (*src_port), ip4->dst_address,
+	    clib_net_to_host_u16 (*dst_port), &session);
+	  if (PREDICT_FALSE (rv))
+	    {
+	      b[0]->error = node->errors[NATMVP_ERROR_MISS];
+	      next[0] = NATMVP_NEXT_DROP;
+	      goto next_packet;
+	    }
+
+	  ip4->src_address = session->public_ip;
+	  *src_port = clib_host_to_net_u16 (session->public_port);
+	}
+      else
+	{
+	  rv =
+	    natmvp_lookup_inbound (now, ip4->protocol, ip4->dst_address,
+				   clib_net_to_host_u16 (*dst_port),
+				   ip4->src_address,
+				   clib_net_to_host_u16 (*src_port), &session);
+	  if (PREDICT_FALSE (rv))
+	    {
+	      b[0]->error = node->errors[NATMVP_ERROR_MISS];
+	      next[0] = NATMVP_NEXT_DROP;
+	      goto next_packet;
+	    }
+
+	  ip4->dst_address = session->internal_ip;
+	  *dst_port = clib_host_to_net_u16 (session->internal_port);
+	}
+
+      natmvp_fix_checksums (vm, b[0], ip4, old_udp_checksum);
+
+    next_packet:
+      b++;
+      next++;
+      n_left--;
+    }
+
+  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
+  return frame->n_vectors;
+}
+
+VLIB_NODE_FN (natmvp_in2out_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  return natmvp_inline (vm, node, frame, NATMVP_DIRECTION_IN2OUT);
+}
+
+VLIB_NODE_FN (natmvp_out2in_node)
+(vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
+{
+  return natmvp_inline (vm, node, frame, NATMVP_DIRECTION_OUT2IN);
+}
+
+VLIB_REGISTER_NODE (natmvp_in2out_node) = {
+  .name = "natmvp-in2out",
+  .vector_size = sizeof (u32),
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = ARRAY_LEN (natmvp_error_strings),
+  .error_strings = natmvp_error_strings,
+  .n_next_nodes = NATMVP_N_NEXT,
+  .next_nodes =
+    {
+      [NATMVP_NEXT_DROP] = "error-drop",
+    },
+};
+
+VLIB_REGISTER_NODE (natmvp_out2in_node) = {
+  .name = "natmvp-out2in",
+  .vector_size = sizeof (u32),
+  .type = VLIB_NODE_TYPE_INTERNAL,
+  .n_errors = ARRAY_LEN (natmvp_error_strings),
+  .error_strings = natmvp_error_strings,
+  .n_next_nodes = NATMVP_N_NEXT,
+  .next_nodes =
+    {
+      [NATMVP_NEXT_DROP] = "error-drop",
+    },
+};
+
+VNET_FEATURE_INIT (natmvp_in2out, static) = {
+  .arc_name = "ip4-unicast",
+  .node_name = "natmvp-in2out",
+  .runs_before = VNET_FEATURES ("ip4-lookup"),
+};
+
+VNET_FEATURE_INIT (natmvp_out2in, static) = {
+  .arc_name = "ip4-unicast",
+  .node_name = "natmvp-out2in",
+  .runs_before = VNET_FEATURES ("ip4-lookup"),
+};
