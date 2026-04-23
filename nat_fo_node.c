@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <natmvp/natmvp.h>
+#include <nat_fo/nat_fo.h>
 #include <vnet/feature/feature.h>
 #include <vnet/ip/ip4.h>
 #include <vnet/tcp/tcp_packet.h>
@@ -8,32 +8,35 @@
 
 typedef enum
 {
-  NATMVP_NEXT_DROP,
-  NATMVP_N_NEXT,
-} natmvp_next_t;
+  NAT_FO_NEXT_DROP,
+  NAT_FO_N_NEXT,
+} nat_fo_next_t;
 
 typedef enum
 {
-  NATMVP_ERROR_MALFORMED,
-  NATMVP_ERROR_MISS,
-  NATMVP_ERROR_UNSUPPORTED_PROTO,
-  NATMVP_N_ERROR,
-} natmvp_error_t;
+  NAT_FO_ERROR_MALFORMED,
+  NAT_FO_ERROR_MISS,
+  NAT_FO_ERROR_UNSUPPORTED_PROTO,
+  NAT_FO_N_ERROR,
+} nat_fo_error_t;
 
-static char *natmvp_error_strings[] = {
-  [NATMVP_ERROR_MALFORMED] = "malformed packet",
-  [NATMVP_ERROR_MISS] = "session miss",
-  [NATMVP_ERROR_UNSUPPORTED_PROTO] = "unsupported L4 protocol",
+static char *nat_fo_error_strings[] = {
+  [NAT_FO_ERROR_MALFORMED] = "malformed packet",
+  [NAT_FO_ERROR_MISS] = "session miss",
+  [NAT_FO_ERROR_UNSUPPORTED_PROTO] = "unsupported L4 protocol",
 };
 
 typedef enum
 {
-  NATMVP_DIRECTION_IN2OUT = 0,
-  NATMVP_DIRECTION_OUT2IN = 1,
-} natmvp_direction_t;
+  NAT_FO_DIRECTION_IN2OUT = 0,
+  NAT_FO_DIRECTION_OUT2IN = 1,
+} nat_fo_direction_t;
 
+/*
+ * Извлекает L4-порты из IPv4-пакета и валидирует минимальные границы заголовков.
+ */
 static_always_inline int
-natmvp_get_l4_ports (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
+nat_fo_get_l4_ports (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
 		     u32 ip4_offset, u16 **src_port, u16 **dst_port,
 		     u16 *udp_checksum)
 {
@@ -77,8 +80,11 @@ natmvp_get_l4_ports (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
   return 1;
 }
 
+/*
+ * Пересчитывает контрольные суммы после NAT-перезаписи адресов и портов.
+ */
 static_always_inline void
-natmvp_fix_checksums (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
+nat_fo_fix_checksums (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
 		      u16 old_udp_checksum)
 {
   ip4->checksum = 0;
@@ -109,9 +115,12 @@ natmvp_fix_checksums (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
 				       VNET_BUFFER_OFFLOAD_F_UDP_CKSUM));
 }
 
+/*
+ * Обрабатывает пачку пакетов в выбранном направлении NAT и передает их дальше по графу.
+ */
 static_always_inline uword
-natmvp_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
-	       natmvp_direction_t direction)
+nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
+	       nat_fo_direction_t direction)
 {
   u32 *from = vlib_frame_vector_args (frame);
   u32 n_left = frame->n_vectors;
@@ -128,45 +137,45 @@ natmvp_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
       u16 *src_port;
       u16 *dst_port;
       u16 old_udp_checksum;
-      natmvp_session_t *session = 0;
+      nat_fo_session_t *session = 0;
       int rv;
 
       vnet_feature_next_u16 (next, b[0]);
 
       if (PREDICT_FALSE (b[0]->current_length < (ip4_offset + sizeof (*ip4))))
 	{
-	  b[0]->error = node->errors[NATMVP_ERROR_MALFORMED];
-	  next[0] = NATMVP_NEXT_DROP;
+	  b[0]->error = node->errors[NAT_FO_ERROR_MALFORMED];
+	  next[0] = NAT_FO_NEXT_DROP;
 	  goto next_packet;
 	}
       ip4 = (ip4_header_t *) (((u8 *) vlib_buffer_get_current (b[0])) +
 			      ip4_offset);
 
-      rv = natmvp_get_l4_ports (vm, b[0], ip4, ip4_offset, &src_port,
+      rv = nat_fo_get_l4_ports (vm, b[0], ip4, ip4_offset, &src_port,
 				&dst_port, &old_udp_checksum);
       if (PREDICT_FALSE (rv < 0))
 	{
-	  b[0]->error = node->errors[NATMVP_ERROR_MALFORMED];
-	  next[0] = NATMVP_NEXT_DROP;
+	  b[0]->error = node->errors[NAT_FO_ERROR_MALFORMED];
+	  next[0] = NAT_FO_NEXT_DROP;
 	  goto next_packet;
 	}
       if (PREDICT_FALSE (rv > 0))
 	{
-	  b[0]->error = node->errors[NATMVP_ERROR_UNSUPPORTED_PROTO];
-	  next[0] = NATMVP_NEXT_DROP;
+	  b[0]->error = node->errors[NAT_FO_ERROR_UNSUPPORTED_PROTO];
+	  next[0] = NAT_FO_NEXT_DROP;
 	  goto next_packet;
 	}
 
-      if (direction == NATMVP_DIRECTION_IN2OUT)
+      if (direction == NAT_FO_DIRECTION_IN2OUT)
 	{
-	  rv = natmvp_get_or_create_outbound (
+	  rv = nat_fo_get_or_create_outbound (
 	    now, ip4->protocol, ip4->src_address,
 	    clib_net_to_host_u16 (*src_port), ip4->dst_address,
 	    clib_net_to_host_u16 (*dst_port), &session);
 	  if (PREDICT_FALSE (rv))
 	    {
-	      b[0]->error = node->errors[NATMVP_ERROR_MISS];
-	      next[0] = NATMVP_NEXT_DROP;
+	      b[0]->error = node->errors[NAT_FO_ERROR_MISS];
+	      next[0] = NAT_FO_NEXT_DROP;
 	      goto next_packet;
 	    }
 
@@ -176,14 +185,14 @@ natmvp_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
       else
 	{
 	  rv =
-	    natmvp_lookup_inbound (now, ip4->protocol, ip4->dst_address,
+	    nat_fo_lookup_inbound (now, ip4->protocol, ip4->dst_address,
 				   clib_net_to_host_u16 (*dst_port),
 				   ip4->src_address,
 				   clib_net_to_host_u16 (*src_port), &session);
 	  if (PREDICT_FALSE (rv))
 	    {
-	      b[0]->error = node->errors[NATMVP_ERROR_MISS];
-	      next[0] = NATMVP_NEXT_DROP;
+	      b[0]->error = node->errors[NAT_FO_ERROR_MISS];
+	      next[0] = NAT_FO_NEXT_DROP;
 	      goto next_packet;
 	    }
 
@@ -191,7 +200,7 @@ natmvp_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	  *dst_port = clib_host_to_net_u16 (session->internal_port);
 	}
 
-      natmvp_fix_checksums (vm, b[0], ip4, old_udp_checksum);
+      nat_fo_fix_checksums (vm, b[0], ip4, old_udp_checksum);
 
     next_packet:
       b++;
@@ -203,52 +212,58 @@ natmvp_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
   return frame->n_vectors;
 }
 
-VLIB_NODE_FN (natmvp_in2out_node)
+/*
+ * Входная функция ноды для направления inside-to-outside.
+ */
+VLIB_NODE_FN (nat_fo_in2out_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return natmvp_inline (vm, node, frame, NATMVP_DIRECTION_IN2OUT);
+  return nat_fo_inline (vm, node, frame, NAT_FO_DIRECTION_IN2OUT);
 }
 
-VLIB_NODE_FN (natmvp_out2in_node)
+/*
+ * Входная функция ноды для направления outside-to-inside.
+ */
+VLIB_NODE_FN (nat_fo_out2in_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return natmvp_inline (vm, node, frame, NATMVP_DIRECTION_OUT2IN);
+  return nat_fo_inline (vm, node, frame, NAT_FO_DIRECTION_OUT2IN);
 }
 
-VLIB_REGISTER_NODE (natmvp_in2out_node) = {
-  .name = "natmvp-in2out",
+VLIB_REGISTER_NODE (nat_fo_in2out_node) = {
+  .name = "nat_fo-in2out",
   .vector_size = sizeof (u32),
   .type = VLIB_NODE_TYPE_INTERNAL,
-  .n_errors = ARRAY_LEN (natmvp_error_strings),
-  .error_strings = natmvp_error_strings,
-  .n_next_nodes = NATMVP_N_NEXT,
+  .n_errors = ARRAY_LEN (nat_fo_error_strings),
+  .error_strings = nat_fo_error_strings,
+  .n_next_nodes = NAT_FO_N_NEXT,
   .next_nodes =
     {
-      [NATMVP_NEXT_DROP] = "error-drop",
+      [NAT_FO_NEXT_DROP] = "error-drop",
     },
 };
 
-VLIB_REGISTER_NODE (natmvp_out2in_node) = {
-  .name = "natmvp-out2in",
+VLIB_REGISTER_NODE (nat_fo_out2in_node) = {
+  .name = "nat_fo-out2in",
   .vector_size = sizeof (u32),
   .type = VLIB_NODE_TYPE_INTERNAL,
-  .n_errors = ARRAY_LEN (natmvp_error_strings),
-  .error_strings = natmvp_error_strings,
-  .n_next_nodes = NATMVP_N_NEXT,
+  .n_errors = ARRAY_LEN (nat_fo_error_strings),
+  .error_strings = nat_fo_error_strings,
+  .n_next_nodes = NAT_FO_N_NEXT,
   .next_nodes =
     {
-      [NATMVP_NEXT_DROP] = "error-drop",
+      [NAT_FO_NEXT_DROP] = "error-drop",
     },
 };
 
-VNET_FEATURE_INIT (natmvp_in2out, static) = {
+VNET_FEATURE_INIT (nat_fo_in2out, static) = {
   .arc_name = "ip4-unicast",
-  .node_name = "natmvp-in2out",
+  .node_name = "nat_fo-in2out",
   .runs_before = VNET_FEATURES ("ip4-lookup"),
 };
 
-VNET_FEATURE_INIT (natmvp_out2in, static) = {
+VNET_FEATURE_INIT (nat_fo_out2in, static) = {
   .arc_name = "ip4-unicast",
-  .node_name = "natmvp-out2in",
+  .node_name = "nat_fo-out2in",
   .runs_before = VNET_FEATURES ("ip4-lookup"),
 };
