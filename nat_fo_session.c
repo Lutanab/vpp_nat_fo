@@ -1,204 +1,44 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
-#include <vppinfra/xxhash.h>
-
 #include <nat_fo/nat_fo.h>
 
-/*
- * Вычисляет хеш ключа для таблицы in2out.
- */
-static_always_inline u32
-nat_fo_hash_in2out_key (const nat_fo_in2out_key_t *key)
-{
-  u64 v0 = ((u64) key->internal_ip.as_u32 << 32) | key->remote_ip.as_u32;
-  u64 v1 = ((u64) key->proto << 48) | ((u64) key->internal_port << 24) |
-	   key->remote_port;
-  return (u32) clib_xxhash (v0 ^ clib_xxhash (v1));
-}
+#define NAT_FO_TIMER_ID_BITS LOG2_TW_TIMERS_PER_OBJECT
+#define NAT_FO_TIMER_ID_MASK ((1u << NAT_FO_TIMER_ID_BITS) - 1u)
+#define NAT_FO_TIMER_POOL_MASK ((1u << (32 - NAT_FO_TIMER_ID_BITS)) - 1u)
 
 /*
- * Вычисляет хеш ключа для таблицы out2in.
- */
-static_always_inline u32
-nat_fo_hash_out2in_key (const nat_fo_out2in_key_t *key)
-{
-  u64 v0 = ((u64) key->public_ip.as_u32 << 32) | key->remote_ip.as_u32;
-  u64 v1 = ((u64) key->proto << 48) | ((u64) key->public_port << 24) |
-	   key->remote_port;
-  return (u32) clib_xxhash (v0 ^ clib_xxhash (v1));
-}
-
-/*
- * Сравнивает два ключа in2out на полное совпадение.
- */
-static_always_inline int
-nat_fo_in2out_key_equal (const nat_fo_in2out_key_t *a,
-			 const nat_fo_in2out_key_t *b)
-{
-  return a->proto == b->proto && a->internal_ip.as_u32 == b->internal_ip.as_u32
-	 && a->internal_port == b->internal_port
-	 && a->remote_ip.as_u32 == b->remote_ip.as_u32
-	 && a->remote_port == b->remote_port;
-}
-
-/*
- * Сравнивает два ключа out2in на полное совпадение.
- */
-static_always_inline int
-nat_fo_out2in_key_equal (const nat_fo_out2in_key_t *a,
-			 const nat_fo_out2in_key_t *b)
-{
-  return a->proto == b->proto && a->public_ip.as_u32 == b->public_ip.as_u32 &&
-	 a->public_port == b->public_port &&
-	 a->remote_ip.as_u32 == b->remote_ip.as_u32 &&
-	 a->remote_port == b->remote_port;
-}
-
-/*
- * Вычисляет индекс бакета для ключа in2out.
- */
-static_always_inline u32
-nat_fo_in2out_bucket_index (const nat_fo_in2out_key_t *key)
-{
-  nat_fo_main_t *nm = &nat_fo_main;
-  return nat_fo_hash_in2out_key (key) % nm->in2out_table.nbuckets;
-}
-
-/*
- * Вычисляет индекс бакета для ключа out2in.
- */
-static_always_inline u32
-nat_fo_out2in_bucket_index (const nat_fo_out2in_key_t *key)
-{
-  nat_fo_main_t *nm = &nat_fo_main;
-  return nat_fo_hash_out2in_key (key) % nm->out2in_table.nbuckets;
-}
-
-/*
- * Захватывает пару бакетов in2out/out2in для атомарных операций с сессией.
+ * Преобразует ключ in2out в формат, пригодный для lookup в bihash.
  */
 static_always_inline void
-nat_fo_lock_bucket_pair (u32 in_bucket_idx, u32 out_bucket_idx)
+nat_fo_build_in2out_kv (const nat_fo_in2out_key_t *key,
+			clib_bihash_kv_24_8_t *kv)
 {
-  nat_fo_main_t *nm = &nat_fo_main;
-  clib_spinlock_lock (&nm->in2out_table.buckets[in_bucket_idx].lock);
-  clib_spinlock_lock (&nm->out2in_table.buckets[out_bucket_idx].lock);
+  kv->key[0] = ((u64) key->internal_ip.as_u32 << 32) | key->remote_ip.as_u32;
+  kv->key[1] = ((u64) key->internal_port << 48) |
+	       ((u64) key->remote_port << 32) | ((u64) key->proto << 24);
+  kv->key[2] = 0;
+  kv->value = 0;
 }
 
 /*
- * Освобождает ранее захваченную пару бакетов in2out/out2in.
+ * Преобразует ключ out2in в формат, пригодный для lookup в bihash.
  */
 static_always_inline void
-nat_fo_unlock_bucket_pair (u32 in_bucket_idx, u32 out_bucket_idx)
+nat_fo_build_out2in_kv (const nat_fo_out2in_key_t *key,
+			clib_bihash_kv_24_8_t *kv)
 {
-  nat_fo_main_t *nm = &nat_fo_main;
-  clib_spinlock_unlock (&nm->out2in_table.buckets[out_bucket_idx].lock);
-  clib_spinlock_unlock (&nm->in2out_table.buckets[in_bucket_idx].lock);
+  kv->key[0] = ((u64) key->public_ip.as_u32 << 32) | key->remote_ip.as_u32;
+  kv->key[1] = ((u64) key->public_port << 48) |
+	       ((u64) key->remote_port << 32) | ((u64) key->proto << 24);
+  kv->key[2] = 0;
+  kv->value = 0;
 }
 
 /*
- * Ищет живую сессию in2out в бакете и при необходимости продлевает ее TTL.
- */
-static nat_fo_session_t *
-nat_fo_find_live_in2out_locked (nat_fo_in2out_bucket_t *bucket,
-				const nat_fo_in2out_key_t *key, f64 now)
-{
-  nat_fo_in2out_entry_t *entry;
-  vec_foreach (entry, bucket->entries)
-    {
-      nat_fo_session_t *session;
-      if (!nat_fo_in2out_key_equal (&entry->key, key))
-	continue;
-
-      session = entry->session;
-      if (session->exp_time <= now)
-	continue;
-
-      if ((session->exp_time - now) < NAT_FO_CRITICAL_TIME)
-	session->exp_time = now + NAT_FO_TTL;
-
-      return session;
-    }
-  return 0;
-}
-
-/*
- * Ищет живую сессию out2in в бакете и при необходимости продлевает ее TTL.
- */
-static nat_fo_session_t *
-nat_fo_find_live_out2in_locked (nat_fo_out2in_bucket_t *bucket,
-				const nat_fo_out2in_key_t *key, f64 now)
-{
-  nat_fo_out2in_entry_t *entry;
-  vec_foreach (entry, bucket->entries)
-    {
-      nat_fo_session_t *session;
-      if (!nat_fo_out2in_key_equal (&entry->key, key))
-	continue;
-
-      session = entry->session;
-      if (session->exp_time <= now)
-	continue;
-
-      if ((session->exp_time - now) < NAT_FO_CRITICAL_TIME)
-	session->exp_time = now + NAT_FO_TTL;
-
-      return session;
-    }
-  return 0;
-}
-
-/*
- * Удаляет конкретную запись из бакета in2out.
- */
-static int
-nat_fo_remove_in2out_entry_locked (nat_fo_in2out_bucket_t *bucket,
-				   const nat_fo_in2out_key_t *key,
-				   nat_fo_session_t *session)
-{
-  u32 i;
-  for (i = vec_len (bucket->entries); i > 0; i--)
-    {
-      u32 idx = i - 1;
-      nat_fo_in2out_entry_t *entry = vec_elt_at_index (bucket->entries, idx);
-      if (entry->session != session)
-	continue;
-      if (!nat_fo_in2out_key_equal (&entry->key, key))
-	continue;
-      vec_del1 (bucket->entries, idx);
-      return 1;
-    }
-  return 0;
-}
-
-/*
- * Удаляет конкретную запись из бакета out2in.
- */
-static int
-nat_fo_remove_out2in_entry_locked (nat_fo_out2in_bucket_t *bucket,
-				   const nat_fo_out2in_key_t *key,
-				   nat_fo_session_t *session)
-{
-  u32 i;
-  for (i = vec_len (bucket->entries); i > 0; i--)
-    {
-      u32 idx = i - 1;
-      nat_fo_out2in_entry_t *entry = vec_elt_at_index (bucket->entries, idx);
-      if (entry->session != session)
-	continue;
-      if (!nat_fo_out2in_key_equal (&entry->key, key))
-	continue;
-      vec_del1 (bucket->entries, idx);
-      return 1;
-    }
-  return 0;
-}
-
-/*
- * Строит ключ in2out из полей существующей сессии.
+ * Собирает ключ in2out из полей существующей сессии.
  */
 static_always_inline void
-nat_fo_fill_in2out_key_from_session (nat_fo_session_t *session,
+nat_fo_fill_in2out_key_from_session (const nat_fo_session_t *session,
 				     nat_fo_in2out_key_t *key)
 {
   key->proto = session->proto;
@@ -209,10 +49,10 @@ nat_fo_fill_in2out_key_from_session (nat_fo_session_t *session,
 }
 
 /*
- * Строит ключ out2in из полей существующей сессии.
+ * Собирает ключ out2in из полей существующей сессии.
  */
 static_always_inline void
-nat_fo_fill_out2in_key_from_session (nat_fo_session_t *session,
+nat_fo_fill_out2in_key_from_session (const nat_fo_session_t *session,
 				     nat_fo_out2in_key_t *key)
 {
   key->proto = session->proto;
@@ -223,65 +63,36 @@ nat_fo_fill_out2in_key_from_session (nat_fo_session_t *session,
 }
 
 /*
- * Добавляет сессию в вектор только если ее там еще нет.
+ * Кодирует индекс и generation сессии в 64-битное значение hash-таблицы.
+ */
+static_always_inline u64
+nat_fo_encode_session_value (u32 session_index, u32 generation)
+{
+  return ((u64) generation << 32) | session_index;
+}
+
+/*
+ * Декодирует 64-битное значение hash-таблицы обратно в индекс и generation.
  */
 static_always_inline void
-nat_fo_append_unique_session (nat_fo_session_t ***sessions,
-			      nat_fo_session_t *candidate)
+nat_fo_decode_session_value (u64 value, u32 *session_index, u32 *generation)
 {
-  nat_fo_session_t **current = *sessions;
-  u32 i;
-
-  for (i = 0; i < vec_len (current); i++)
-    if (current[i] == candidate)
-      return;
-
-  vec_add1 (current, candidate);
-  *sessions = current;
+  *session_index = (u32) value;
+  *generation = (u32) (value >> 32);
 }
 
 /*
- * Собирает и удаляет истекшие записи из бакета in2out.
+ * Возвращает интервал таймера в тиках с гарантией, что он не нулевой.
  */
-static void
-nat_fo_collect_expired_in2out_locked (nat_fo_in2out_bucket_t *bucket, f64 now,
-				      nat_fo_session_t ***sessions_to_delete)
+static_always_inline u64
+nat_fo_timer_interval_ticks (void)
 {
-  u32 i;
-  for (i = vec_len (bucket->entries); i > 0; i--)
-    {
-      u32 idx = i - 1;
-      nat_fo_in2out_entry_t *entry = vec_elt_at_index (bucket->entries, idx);
-      if (entry->session->exp_time > now)
-	continue;
-
-      nat_fo_append_unique_session (sessions_to_delete, entry->session);
-      vec_del1 (bucket->entries, idx);
-    }
+  u64 ticks = (u64) NAT_FO_TTL;
+  return ticks == 0 ? 1 : ticks;
 }
 
 /*
- * Собирает и удаляет истекшие записи из бакета out2in.
- */
-static void
-nat_fo_collect_expired_out2in_locked (nat_fo_out2in_bucket_t *bucket, f64 now,
-				      nat_fo_session_t ***sessions_to_delete)
-{
-  u32 i;
-  for (i = vec_len (bucket->entries); i > 0; i--)
-    {
-      u32 idx = i - 1;
-      nat_fo_out2in_entry_t *entry = vec_elt_at_index (bucket->entries, idx);
-      if (entry->session->exp_time > now)
-	continue;
-
-      nat_fo_append_unique_session (sessions_to_delete, entry->session);
-      vec_del1 (bucket->entries, idx);
-    }
-}
-
-/*
- * Резервирует следующий публичный порт из настроенного диапазона.
+ * Выделяет следующий публичный порт из настроенного диапазона.
  */
 static int
 nat_fo_reserve_public_port (u16 *port)
@@ -289,7 +100,8 @@ nat_fo_reserve_public_port (u16 *port)
   nat_fo_main_t *nm = &nat_fo_main;
   u16 candidate;
 
-  if (nm->public_port_start > nm->public_port_end)
+  if (nm->public_port_start == 0 || nm->public_port_end == 0 ||
+      nm->public_port_start > nm->public_port_end)
     return -1;
 
   clib_spinlock_lock (&nm->port_lock);
@@ -309,41 +121,158 @@ nat_fo_reserve_public_port (u16 *port)
 }
 
 /*
- * Удаляет сессию из обеих таблиц и освобождает ее память.
+ * Достает валидную сессию из pool по значению, хранящемуся в bihash.
  */
-void
-nat_fo_session_delete (nat_fo_session_t *session)
+static nat_fo_session_t *
+nat_fo_get_session_by_value_locked (u64 value, u32 *session_index)
 {
   nat_fo_main_t *nm = &nat_fo_main;
-  nat_fo_in2out_key_t in2out_key;
-  nat_fo_out2in_key_t out2in_key;
-  nat_fo_in2out_bucket_t *in_bucket;
-  nat_fo_out2in_bucket_t *out_bucket;
-  u32 in_bucket_idx;
-  u32 out_bucket_idx;
-  int removed_in;
-  int removed_out;
+  nat_fo_session_t *session;
+  u32 index;
+  u32 generation;
 
-  if (!session)
+  nat_fo_decode_session_value (value, &index, &generation);
+  if (index >= vec_len (nm->sessions))
+    return 0;
+  if (pool_is_free_index (nm->sessions, index))
+    return 0;
+
+  session = pool_elt_at_index (nm->sessions, index);
+  if (session->generation != generation)
+    return 0;
+
+  if (session_index)
+    *session_index = index;
+  return session;
+}
+
+/*
+ * Сдвигает срок жизни сессии и обновляет ее таймер.
+ */
+static_always_inline void
+nat_fo_refresh_session_locked (nat_fo_session_t *session, f64 now)
+{
+  if ((session->exp_time - now) >= NAT_FO_CRITICAL_TIME)
     return;
 
+  session->exp_time = now + NAT_FO_TTL;
+  if (session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
+    TW (tw_timer_update) (&nat_fo_main.timer_wheel, session->timer_handle,
+			  nat_fo_timer_interval_ticks ());
+}
+
+/*
+ * Удаляет сессию по индексу из обеих таблиц и освобождает ее в pool.
+ */
+static void
+nat_fo_session_delete_by_index_locked (u32 session_index, int stop_timer)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  nat_fo_session_t *session;
+  nat_fo_in2out_key_t in2out_key;
+  nat_fo_out2in_key_t out2in_key;
+  clib_bihash_kv_24_8_t in2out_kv;
+  clib_bihash_kv_24_8_t out2in_kv;
+
+  if (session_index >= vec_len (nm->sessions))
+    return;
+  if (pool_is_free_index (nm->sessions, session_index))
+    return;
+
+  session = pool_elt_at_index (nm->sessions, session_index);
   nat_fo_fill_in2out_key_from_session (session, &in2out_key);
   nat_fo_fill_out2in_key_from_session (session, &out2in_key);
+  nat_fo_build_in2out_kv (&in2out_key, &in2out_kv);
+  nat_fo_build_out2in_kv (&out2in_key, &out2in_kv);
 
-  in_bucket_idx = nat_fo_in2out_bucket_index (&in2out_key);
-  out_bucket_idx = nat_fo_out2in_bucket_index (&out2in_key);
-  in_bucket = vec_elt_at_index (nm->in2out_table.buckets, in_bucket_idx);
-  out_bucket = vec_elt_at_index (nm->out2in_table.buckets, out_bucket_idx);
+  (void) clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 0);
+  (void) clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 0);
 
-  nat_fo_lock_bucket_pair (in_bucket_idx, out_bucket_idx);
-  removed_in = nat_fo_remove_in2out_entry_locked (in_bucket, &in2out_key,
-						  session);
-  removed_out = nat_fo_remove_out2in_entry_locked (out_bucket, &out2in_key,
-						  session);
-  nat_fo_unlock_bucket_pair (in_bucket_idx, out_bucket_idx);
+  if (stop_timer && session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
+    TW (tw_timer_stop) (&nm->timer_wheel, session->timer_handle);
 
-  if (removed_in || removed_out)
-    clib_mem_free (session);
+  session->timer_handle = NAT_FO_INVALID_TIMER_HANDLE;
+  pool_put_index (nm->sessions, session_index);
+}
+
+/*
+ * Удаляет все сессии по списку индексов.
+ */
+static void
+nat_fo_delete_sessions_vector_locked (u32 *session_indices, int stop_timers)
+{
+  u32 i;
+
+  for (i = 0; i < vec_len (session_indices); i++)
+    nat_fo_session_delete_by_index_locked (session_indices[i], stop_timers);
+}
+
+/*
+ * Пытается найти и вернуть живую outbound-сессию по ключу in2out.
+ */
+static int
+nat_fo_lookup_outbound_locked (f64 now, const nat_fo_in2out_key_t *key,
+			       ip4_address_t *public_ip, u16 *public_port)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  clib_bihash_kv_24_8_t search_kv;
+  clib_bihash_kv_24_8_t value_kv;
+  nat_fo_session_t *session;
+  u32 session_index;
+
+  nat_fo_build_in2out_kv (key, &search_kv);
+  if (clib_bihash_search_24_8 (&nm->in2out, &search_kv, &value_kv))
+    return -1;
+
+  session = nat_fo_get_session_by_value_locked (value_kv.value, &session_index);
+  if (!session)
+    {
+      (void) clib_bihash_add_del_24_8 (&nm->in2out, &search_kv, 0);
+      return -1;
+    }
+
+  if (session->exp_time <= now)
+    {
+      nat_fo_session_delete_by_index_locked (session_index, 1);
+      return -1;
+    }
+
+  nat_fo_refresh_session_locked (session, now);
+  *public_ip = session->public_ip;
+  *public_port = session->public_port;
+  return 0;
+}
+
+/*
+ * Проверяет, свободен ли кандидат out2in, и удаляет протухший stale при необходимости.
+ */
+static int
+nat_fo_out2in_candidate_busy_locked (f64 now, const nat_fo_out2in_key_t *key)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  clib_bihash_kv_24_8_t search_kv;
+  clib_bihash_kv_24_8_t value_kv;
+  nat_fo_session_t *session;
+  u32 session_index;
+
+  nat_fo_build_out2in_kv (key, &search_kv);
+  if (clib_bihash_search_24_8 (&nm->out2in, &search_kv, &value_kv))
+    return 0;
+
+  session = nat_fo_get_session_by_value_locked (value_kv.value, &session_index);
+  if (!session)
+    {
+      (void) clib_bihash_add_del_24_8 (&nm->out2in, &search_kv, 0);
+      return 0;
+    }
+
+  if (session->exp_time <= now)
+    {
+      nat_fo_session_delete_by_index_locked (session_index, 1);
+      return 0;
+    }
+
+  return 1;
 }
 
 /*
@@ -352,7 +281,8 @@ nat_fo_session_delete (nat_fo_session_t *session)
 int
 nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
 			       u16 internal_port, ip4_address_t remote_ip,
-			       u16 remote_port, nat_fo_session_t **result)
+			       u16 remote_port, ip4_address_t *public_ip,
+			       u16 *public_port)
 {
   nat_fo_main_t *nm = &nat_fo_main;
   nat_fo_in2out_key_t in2out_key = {
@@ -362,23 +292,17 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
     .remote_ip = remote_ip,
     .remote_port = remote_port,
   };
-  u32 in_bucket_idx = nat_fo_in2out_bucket_index (&in2out_key);
-  nat_fo_in2out_bucket_t *in_bucket =
-    vec_elt_at_index (nm->in2out_table.buckets, in_bucket_idx);
-  nat_fo_session_t *session = 0;
   u32 attempts;
   u32 max_attempts;
 
-  *result = 0;
   if (!nm->public_addr_set)
     return -1;
 
-  clib_spinlock_lock (&in_bucket->lock);
-  session = nat_fo_find_live_in2out_locked (in_bucket, &in2out_key, now);
-  clib_spinlock_unlock (&in_bucket->lock);
-  if (session)
+  clib_spinlock_lock (&nm->session_lock);
+
+  if (!nat_fo_lookup_outbound_locked (now, &in2out_key, public_ip, public_port))
     {
-      *result = session;
+      clib_spinlock_unlock (&nm->session_lock);
       return 0;
     }
 
@@ -386,81 +310,76 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
   for (attempts = 0; attempts < max_attempts; attempts++)
     {
       nat_fo_out2in_key_t out2in_key;
-      nat_fo_out2in_bucket_t *out_bucket;
-      nat_fo_in2out_entry_t *new_in_entry;
-      nat_fo_out2in_entry_t *new_out_entry;
-      nat_fo_session_t **expired_sessions = 0;
-      u32 out_bucket_idx;
-      u16 public_port;
+      nat_fo_session_t *session;
+      clib_bihash_kv_24_8_t in2out_kv;
+      clib_bihash_kv_24_8_t out2in_kv;
+      u32 session_index;
+      u64 encoded_value;
+      int rv_in;
+      int rv_out;
+      u16 selected_public_port;
 
-      if (nat_fo_reserve_public_port (&public_port))
-	return -1;
+      if (nat_fo_reserve_public_port (&selected_public_port))
+	continue;
 
       out2in_key.proto = proto;
       out2in_key.public_ip = nm->public_addr;
-      out2in_key.public_port = public_port;
+      out2in_key.public_port = selected_public_port;
       out2in_key.remote_ip = remote_ip;
       out2in_key.remote_port = remote_port;
-      out_bucket_idx = nat_fo_out2in_bucket_index (&out2in_key);
-      out_bucket =
-	vec_elt_at_index (nm->out2in_table.buckets, out_bucket_idx);
 
-      nat_fo_lock_bucket_pair (in_bucket_idx, out_bucket_idx);
-      session = nat_fo_find_live_in2out_locked (in_bucket, &in2out_key, now);
-      if (session)
-	{
-	  nat_fo_unlock_bucket_pair (in_bucket_idx, out_bucket_idx);
-	  *result = session;
-	  return 0;
-	}
+      if (nat_fo_out2in_candidate_busy_locked (now, &out2in_key))
+	continue;
 
-      if (nat_fo_find_live_out2in_locked (out_bucket, &out2in_key, now))
-	{
-	  nat_fo_unlock_bucket_pair (in_bucket_idx, out_bucket_idx);
-	  continue;
-	}
+      pool_get_zero (nm->sessions, session);
+      session_index = session - nm->sessions;
 
-      if (vec_len (in_bucket->entries) > NAT_FO_CRITICAL_BUCKET_SIZE)
-	nat_fo_collect_expired_in2out_locked (in_bucket, now, &expired_sessions);
-      if (vec_len (out_bucket->entries) > NAT_FO_CRITICAL_BUCKET_SIZE)
-	nat_fo_collect_expired_out2in_locked (out_bucket, now, &expired_sessions);
+      nm->next_session_generation++;
+      if (nm->next_session_generation == 0)
+	nm->next_session_generation++;
 
-      session = clib_mem_alloc (sizeof (*session));
-      if (!session)
-	{
-	  nat_fo_unlock_bucket_pair (in_bucket_idx, out_bucket_idx);
-	  vec_free (expired_sessions);
-	  return -1;
-	}
-
-      clib_memset (session, 0, sizeof (*session));
       session->proto = proto;
       session->internal_ip = internal_ip;
       session->internal_port = internal_port;
       session->public_ip = nm->public_addr;
-      session->public_port = public_port;
+      session->public_port = selected_public_port;
       session->remote_ip = remote_ip;
       session->remote_port = remote_port;
+      session->generation = nm->next_session_generation;
+      session->timer_id = (u8) (session->generation & NAT_FO_TIMER_ID_MASK);
       session->exp_time = now + NAT_FO_TTL;
+      session->timer_handle = TW (tw_timer_start) (
+	&nm->timer_wheel, session_index, session->timer_id,
+	nat_fo_timer_interval_ticks ());
 
-      vec_add2 (in_bucket->entries, new_in_entry, 1);
-      new_in_entry->key = in2out_key;
-      new_in_entry->session = session;
+      nat_fo_build_in2out_kv (&in2out_key, &in2out_kv);
+      nat_fo_build_out2in_kv (&out2in_key, &out2in_kv);
+      encoded_value =
+	nat_fo_encode_session_value (session_index, session->generation);
+      in2out_kv.value = encoded_value;
+      out2in_kv.value = encoded_value;
 
-      vec_add2 (out_bucket->entries, new_out_entry, 1);
-      new_out_entry->key = out2in_key;
-      new_out_entry->session = session;
+      rv_in = clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 1);
+      rv_out = clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 1);
+      if (rv_in || rv_out)
+	{
+	  if (!rv_in)
+	    (void) clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 0);
+	  if (!rv_out)
+	    (void) clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 0);
+	  if (session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
+	    TW (tw_timer_stop) (&nm->timer_wheel, session->timer_handle);
+	  pool_put_index (nm->sessions, session_index);
+	  continue;
+	}
 
-      nat_fo_unlock_bucket_pair (in_bucket_idx, out_bucket_idx);
-
-      for (u32 i = 0; i < vec_len (expired_sessions); i++)
-	nat_fo_session_delete (expired_sessions[i]);
-      vec_free (expired_sessions);
-
-      *result = session;
+      *public_ip = session->public_ip;
+      *public_port = session->public_port;
+      clib_spinlock_unlock (&nm->session_lock);
       return 0;
     }
 
+  clib_spinlock_unlock (&nm->session_lock);
   return -1;
 }
 
@@ -470,7 +389,8 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
 int
 nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
 		       u16 public_port, ip4_address_t remote_ip,
-		       u16 remote_port, nat_fo_session_t **result)
+		       u16 remote_port, ip4_address_t *internal_ip,
+		       u16 *internal_port)
 {
   nat_fo_main_t *nm = &nat_fo_main;
   nat_fo_out2in_key_t out2in_key = {
@@ -480,76 +400,165 @@ nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
     .remote_ip = remote_ip,
     .remote_port = remote_port,
   };
-  u32 out_bucket_idx = nat_fo_out2in_bucket_index (&out2in_key);
-  nat_fo_out2in_bucket_t *out_bucket =
-    vec_elt_at_index (nm->out2in_table.buckets, out_bucket_idx);
-  nat_fo_session_t *session = 0;
+  clib_bihash_kv_24_8_t search_kv;
+  clib_bihash_kv_24_8_t value_kv;
+  nat_fo_session_t *session;
+  u32 session_index;
 
-  *result = 0;
+  clib_spinlock_lock (&nm->session_lock);
 
-  clib_spinlock_lock (&out_bucket->lock);
-  session = nat_fo_find_live_out2in_locked (out_bucket, &out2in_key, now);
-  clib_spinlock_unlock (&out_bucket->lock);
+  nat_fo_build_out2in_kv (&out2in_key, &search_kv);
+  if (clib_bihash_search_24_8 (&nm->out2in, &search_kv, &value_kv))
+    {
+      clib_spinlock_unlock (&nm->session_lock);
+      return -1;
+    }
+
+  session = nat_fo_get_session_by_value_locked (value_kv.value, &session_index);
   if (!session)
-    return -1;
+    {
+      (void) clib_bihash_add_del_24_8 (&nm->out2in, &search_kv, 0);
+      clib_spinlock_unlock (&nm->session_lock);
+      return -1;
+    }
 
-  *result = session;
+  if (session->exp_time <= now)
+    {
+      nat_fo_session_delete_by_index_locked (session_index, 1);
+      clib_spinlock_unlock (&nm->session_lock);
+      return -1;
+    }
+
+  nat_fo_refresh_session_locked (session, now);
+  *internal_ip = session->internal_ip;
+  *internal_port = session->internal_port;
+  clib_spinlock_unlock (&nm->session_lock);
   return 0;
 }
 
 /*
- * Очищает все сессии NAT из таблиц.
+ * Очищает все активные NAT-сессии.
  */
 clib_error_t *
 nat_fo_clear_sessions (void)
 {
   nat_fo_main_t *nm = &nat_fo_main;
-  nat_fo_session_t **sessions = 0;
-  u32 b;
+  u32 *session_indices = 0;
+  u32 session_index;
 
-  for (b = 0; b < nm->in2out_table.nbuckets; b++)
-    {
-      nat_fo_in2out_bucket_t *bucket =
-	vec_elt_at_index (nm->in2out_table.buckets, b);
-      nat_fo_in2out_entry_t *entry;
+  clib_spinlock_lock (&nm->session_lock);
+  pool_foreach_index (session_index, nm->sessions)
+    vec_add1 (session_indices, session_index);
+  nat_fo_delete_sessions_vector_locked (session_indices, 1);
+  clib_spinlock_unlock (&nm->session_lock);
 
-      clib_spinlock_lock (&bucket->lock);
-      vec_foreach (entry, bucket->entries)
-	nat_fo_append_unique_session (&sessions, entry->session);
-      clib_spinlock_unlock (&bucket->lock);
-    }
-
-  for (b = 0; b < vec_len (sessions); b++)
-    nat_fo_session_delete (sessions[b]);
-
-  vec_free (sessions);
+  vec_free (session_indices);
   return 0;
 }
 
 /*
- * Считает агрегированную статистику по текущим и всем сессиям.
+ * Возвращает агрегированную статистику по текущим сессиям.
  */
 void
 nat_fo_get_stats (nat_fo_stats_t *stats)
 {
   nat_fo_main_t *nm = &nat_fo_main;
+  nat_fo_session_t *session;
   f64 now = vlib_time_now (nm->vlib_main);
-  u32 b;
 
   clib_memset (stats, 0, sizeof (*stats));
-  for (b = 0; b < nm->in2out_table.nbuckets; b++)
+  clib_spinlock_lock (&nm->session_lock);
+  pool_foreach (session, nm->sessions)
     {
-      nat_fo_in2out_bucket_t *bucket =
-	vec_elt_at_index (nm->in2out_table.buckets, b);
-      nat_fo_in2out_entry_t *entry;
-
-      clib_spinlock_lock (&bucket->lock);
-      vec_foreach (entry, bucket->entries)
-	{
-	  stats->total_entries++;
-	  if (entry->session->exp_time > now)
-	    stats->live_sessions++;
-	}
-      clib_spinlock_unlock (&bucket->lock);
+      stats->total_entries++;
+      if (session->exp_time > now)
+	stats->live_sessions++;
     }
+  clib_spinlock_unlock (&nm->session_lock);
+}
+
+/*
+ * Обрабатывает один истекший timer-wheel event.
+ */
+static void
+nat_fo_process_expired_timer_locked (u32 event, f64 now)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  nat_fo_session_t *session;
+  u32 session_index = event & NAT_FO_TIMER_POOL_MASK;
+  u8 timer_id = (u8) (event >> (32 - NAT_FO_TIMER_ID_BITS));
+
+  if (session_index >= vec_len (nm->sessions))
+    return;
+  if (pool_is_free_index (nm->sessions, session_index))
+    return;
+
+  session = pool_elt_at_index (nm->sessions, session_index);
+  if (session->timer_id != timer_id)
+    return;
+  if (session->exp_time > now)
+    return;
+
+  session->timer_handle = NAT_FO_INVALID_TIMER_HANDLE;
+  nat_fo_session_delete_by_index_locked (session_index, 0);
+}
+
+/*
+ * Фоновый процесс истечения TTL, который чистит сессии по timer wheel.
+ */
+uword
+nat_fo_timer_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
+		      vlib_frame_t *f)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u32 *expired = 0;
+
+  CLIB_UNUSED (vlib_node_runtime_t * _) = rt;
+  CLIB_UNUSED (vlib_frame_t * __) = f;
+
+  while (1)
+    {
+      f64 now;
+      u32 *event;
+
+      vlib_process_wait_for_event_or_clock (vm, NAT_FO_TIMER_POLL_INTERVAL);
+      (void) vlib_process_get_events (vm, 0);
+
+      now = vlib_time_now (vm);
+      clib_spinlock_lock (&nm->session_lock);
+      expired =
+	TW (tw_timer_expire_timers_vec) (&nm->timer_wheel, now, expired);
+      if (expired)
+	{
+	  vec_foreach (event, expired)
+	    nat_fo_process_expired_timer_locked (*event, now);
+	  vec_set_len (expired, 0);
+	}
+      clib_spinlock_unlock (&nm->session_lock);
+    }
+
+  return 0;
+}
+
+/*
+ * Инициализирует таблицы сессий и фоновый процесс очистки timer wheel.
+ */
+clib_error_t *
+nat_fo_session_subsystem_init (vlib_main_t *vm)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+
+  clib_bihash_init_24_8 (&nm->in2out, "nat_fo-in2out", NAT_FO_IN2OUT_BUCKETS,
+			 NAT_FO_BIHASH_MEMORY);
+  clib_bihash_init_24_8 (&nm->out2in, "nat_fo-out2in", NAT_FO_OUT2IN_BUCKETS,
+			 NAT_FO_BIHASH_MEMORY);
+
+  TW (tw_timer_wheel_init) (&nm->timer_wheel, 0, 1.0, ~0);
+  nm->timer_wheel.last_run_time = vlib_time_now (vm);
+  nm->timer_process_node_index =
+    vlib_process_create (vm, "nat-fo-timer-process", nat_fo_timer_process, 16);
+  if (nm->timer_process_node_index == ~0)
+    return clib_error_return (0, "failed to create timer process");
+
+  return 0;
 }

@@ -137,7 +137,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
       u16 *src_port;
       u16 *dst_port;
       u16 old_udp_checksum;
-      nat_fo_session_t *session = 0;
+      ip4_address_t translated_ip;
+      u16 translated_port;
       int rv;
 
       vnet_feature_next_u16 (next, b[0]);
@@ -171,7 +172,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	  rv = nat_fo_get_or_create_outbound (
 	    now, ip4->protocol, ip4->src_address,
 	    clib_net_to_host_u16 (*src_port), ip4->dst_address,
-	    clib_net_to_host_u16 (*dst_port), &session);
+	    clib_net_to_host_u16 (*dst_port), &translated_ip,
+	    &translated_port);
 	  if (PREDICT_FALSE (rv))
 	    {
 	      b[0]->error = node->errors[NAT_FO_ERROR_MISS];
@@ -179,8 +181,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	      goto next_packet;
 	    }
 
-	  ip4->src_address = session->public_ip;
-	  *src_port = clib_host_to_net_u16 (session->public_port);
+	  ip4->src_address = translated_ip;
+	  *src_port = clib_host_to_net_u16 (translated_port);
 	}
       else
 	{
@@ -188,7 +190,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	    nat_fo_lookup_inbound (now, ip4->protocol, ip4->dst_address,
 				   clib_net_to_host_u16 (*dst_port),
 				   ip4->src_address,
-				   clib_net_to_host_u16 (*src_port), &session);
+				   clib_net_to_host_u16 (*src_port),
+				   &translated_ip, &translated_port);
 	  if (PREDICT_FALSE (rv))
 	    {
 	      b[0]->error = node->errors[NAT_FO_ERROR_MISS];
@@ -196,8 +199,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	      goto next_packet;
 	    }
 
-	  ip4->dst_address = session->internal_ip;
-	  *dst_port = clib_host_to_net_u16 (session->internal_port);
+	  ip4->dst_address = translated_ip;
+	  *dst_port = clib_host_to_net_u16 (translated_port);
 	}
 
       nat_fo_fix_checksums (vm, b[0], ip4, old_udp_checksum);
