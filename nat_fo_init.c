@@ -27,6 +27,7 @@ nat_fo_init (vlib_main_t *vm)
   nm->public_port_end = NAT_FO_DEFAULT_PORT_END;
   nm->next_port = NAT_FO_DEFAULT_PORT_START;
   nm->next_session_generation = 1;
+  nm->shm_fd = -1;
 
   err = nat_fo_session_subsystem_init (vm);
   if (err)

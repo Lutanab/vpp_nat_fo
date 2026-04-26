@@ -108,6 +108,27 @@ VLIB_CLI_COMMAND (nat_fo_clear_sessions_command, static) = {
 };
 
 static clib_error_t *
+nat_fo_shm_command_fn (vlib_main_t *vm, unformat_input_t *input,
+		       vlib_cli_command_t *cmd)
+{
+  CLIB_UNUSED (vlib_main_t * _) = vm;
+  CLIB_UNUSED (vlib_cli_command_t * __) = cmd;
+
+  if (unformat (input, "clear"))
+    return nat_fo_clear_sessions ();
+  if (unformat (input, "unlink"))
+    return nat_fo_shm_recreate ();
+
+  return clib_error_return (0, "usage: nat_fo shm <clear|unlink>");
+}
+
+VLIB_CLI_COMMAND (nat_fo_shm_command, static) = {
+  .path = "nat_fo shm",
+  .short_help = "nat_fo shm <clear|unlink>",
+  .function = nat_fo_shm_command_fn,
+};
+
+static clib_error_t *
 show_nat_fo_command_fn (vlib_main_t *vm, unformat_input_t *input,
 			vlib_cli_command_t *cmd)
 {
@@ -123,6 +144,12 @@ show_nat_fo_command_fn (vlib_main_t *vm, unformat_input_t *input,
     format_ip4_address, &nm->public_addr);
   vlib_cli_output (vm, "nat_fo port-range: %u-%u next=%u", nm->public_port_start,
 		   nm->public_port_end, nm->next_port);
+  if (nm->shm_header)
+    vlib_cli_output (vm,
+		     "nat_fo shm: path=%s slots=%u recovered=%u expired=%u",
+		     NAT_FO_SHM_PATH, nm->shm_header->max_sessions,
+		     nm->shm_header->recovered_sessions,
+		     nm->shm_header->expired_sessions);
   vlib_cli_output (vm, "nat_fo sessions: live=%u total=%u", stats.live_sessions,
 		   stats.total_entries);
 

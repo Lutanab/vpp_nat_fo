@@ -1,10 +1,19 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
+#include <errno.h>
+#include <fcntl.h>
 #include <nat_fo/nat_fo.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
 
 #define NAT_FO_TIMER_ID_BITS LOG2_TW_TIMERS_PER_OBJECT
 #define NAT_FO_TIMER_ID_MASK ((1u << NAT_FO_TIMER_ID_BITS) - 1u)
 #define NAT_FO_TIMER_POOL_MASK ((1u << (32 - NAT_FO_TIMER_ID_BITS)) - 1u)
+#define NAT_FO_NSEC_PER_SEC 1000000000ULL
+
+static clib_error_t *nat_fo_shm_init (void);
 
 /*
  * Преобразует ключ in2out в формат, пригодный для lookup в bihash.
@@ -82,13 +91,79 @@ nat_fo_decode_session_value (u64 value, u32 *session_index, u32 *generation)
 }
 
 /*
- * Возвращает интервал таймера в тиках с гарантией, что он не нулевой.
+ * Возвращает текущее monotonic-время в наносекундах.
+ */
+static u64
+nat_fo_monotonic_time_ns (void)
+{
+  struct timespec ts;
+
+  if (clock_gettime (CLOCK_MONOTONIC, &ts) != 0)
+    return 0;
+
+  return ((u64) ts.tv_sec * NAT_FO_NSEC_PER_SEC) + (u64) ts.tv_nsec;
+}
+
+/*
+ * Преобразует интервал в секундах в интервал таймера в тиках с защитой от нуля.
  */
 static_always_inline u64
-nat_fo_timer_interval_ticks (void)
+nat_fo_timer_interval_ticks (f64 interval_seconds)
 {
-  u64 ticks = (u64) NAT_FO_TTL;
+  u64 ticks = (u64) clib_max (interval_seconds, 1.0);
   return ticks == 0 ? 1 : ticks;
+}
+
+/*
+ * Возвращает размер shm-региона, в котором лежат заголовок и сессионные слоты.
+ */
+static_always_inline uword
+nat_fo_shm_size (void)
+{
+  return sizeof (nat_fo_shm_header_t) +
+	 (NAT_FO_SHM_MAX_SESSIONS * sizeof (nat_fo_shm_session_t));
+}
+
+/*
+ * Обнуляет durable-запись сессии в shm.
+ */
+static_always_inline void
+nat_fo_shm_clear_session (nat_fo_shm_session_t *shm_session)
+{
+  clib_memset (shm_session, 0, sizeof (*shm_session));
+}
+
+/*
+ * Проверяет, что durable-запись сессии занята.
+ */
+static_always_inline int
+nat_fo_shm_session_is_active (const nat_fo_shm_session_t *shm_session)
+{
+  return shm_session->in_use != 0;
+}
+
+/*
+ * Проверяет, истекла ли durable-запись сессии.
+ */
+static_always_inline int
+nat_fo_shm_session_is_expired (const nat_fo_shm_session_t *shm_session,
+				      u64 now_ns)
+{
+  return shm_session->expire_at_ns <= now_ns;
+}
+
+/*
+ * Возвращает слот durable-сессии по индексу или NULL, если индекс невалиден.
+ */
+static_always_inline nat_fo_shm_session_t *
+nat_fo_get_shm_session (u32 shm_index)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+
+  if (!nm->shm_sessions || shm_index >= NAT_FO_SHM_MAX_SESSIONS)
+    return 0;
+
+  return &nm->shm_sessions[shm_index];
 }
 
 /*
@@ -115,6 +190,8 @@ nat_fo_reserve_public_port (u16 *port)
   if (candidate > nm->public_port_end)
     candidate = nm->public_port_start;
   nm->next_port = candidate;
+  if (nm->shm_header)
+    nm->shm_header->next_port = candidate;
 
   clib_spinlock_unlock (&nm->port_lock);
   return 0;
@@ -147,22 +224,172 @@ nat_fo_get_session_by_value_locked (u64 value, u32 *session_index)
 }
 
 /*
- * Сдвигает срок жизни сессии и обновляет ее таймер.
+ * Выделяет свободный durable-слот для новой сессии.
+ */
+static u32
+nat_fo_shm_alloc_session_slot_locked (void)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u32 i;
+
+  if (!nm->shm_sessions)
+    return NAT_FO_INVALID_SHM_INDEX;
+
+  for (i = 0; i < NAT_FO_SHM_MAX_SESSIONS; i++)
+    if (!nat_fo_shm_session_is_active (&nm->shm_sessions[i]))
+      return i;
+
+  return NAT_FO_INVALID_SHM_INDEX;
+}
+
+/*
+ * Заполняет shm-слот новой сессией и делает его видимым для recovery.
+ */
+static void
+nat_fo_shm_write_session_locked (u32 shm_index, u8 proto,
+				 ip4_address_t internal_ip,
+				 u16 internal_port,
+				 ip4_address_t public_ip,
+				 u16 public_port,
+				 ip4_address_t remote_ip,
+				 u16 remote_port,
+				 u32 generation, u64 expire_at_ns)
+{
+  nat_fo_shm_session_t *shm_session = nat_fo_get_shm_session (shm_index);
+
+  if (!shm_session)
+    return;
+
+  nat_fo_shm_clear_session (shm_session);
+  shm_session->proto = proto;
+  shm_session->internal_ip = internal_ip;
+  shm_session->internal_port = internal_port;
+  shm_session->public_ip = public_ip;
+  shm_session->public_port = public_port;
+  shm_session->remote_ip = remote_ip;
+  shm_session->remote_port = remote_port;
+  shm_session->generation = generation;
+  shm_session->expire_at_ns = expire_at_ns;
+  CLIB_MEMORY_STORE_BARRIER ();
+  shm_session->in_use = 1;
+}
+
+/*
+ * Удаляет durable-сессию из shm.
+ */
+static void
+nat_fo_shm_delete_session_locked (u32 shm_index)
+{
+  nat_fo_shm_session_t *shm_session = nat_fo_get_shm_session (shm_index);
+
+  if (!shm_session)
+    return;
+
+  nat_fo_shm_clear_session (shm_session);
+}
+
+/*
+ * Обновляет durable TTL в shm и синхронизирует runtime-сессию.
  */
 static_always_inline void
 nat_fo_refresh_session_locked (nat_fo_session_t *session, f64 now)
 {
+  nat_fo_shm_session_t *shm_session;
+  u64 expire_at_ns;
+
   if ((session->exp_time - now) >= NAT_FO_CRITICAL_TIME)
     return;
 
+  expire_at_ns = nat_fo_monotonic_time_ns () +
+		 ((u64) NAT_FO_TTL * NAT_FO_NSEC_PER_SEC);
   session->exp_time = now + NAT_FO_TTL;
+  shm_session = nat_fo_get_shm_session (session->shm_index);
+  if (shm_session && nat_fo_shm_session_is_active (shm_session))
+    shm_session->expire_at_ns = expire_at_ns;
+
   if (session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
     TW (tw_timer_update) (&nat_fo_main.timer_wheel, session->timer_handle,
-			  nat_fo_timer_interval_ticks ());
+			  nat_fo_timer_interval_ticks (NAT_FO_TTL));
 }
 
 /*
- * Удаляет сессию по индексу из обеих таблиц и освобождает ее в pool.
+ * Добавляет runtime-сессию из durable shm-слота в pool, hash-таблицы и timer wheel.
+ */
+static int
+nat_fo_install_runtime_session_from_shm_locked (u32 shm_index, f64 now,
+					 nat_fo_session_t **session_result)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  nat_fo_shm_session_t *shm_session = nat_fo_get_shm_session (shm_index);
+  nat_fo_session_t *session;
+  nat_fo_in2out_key_t in2out_key;
+  nat_fo_out2in_key_t out2in_key;
+  clib_bihash_kv_24_8_t in2out_kv;
+  clib_bihash_kv_24_8_t out2in_kv;
+  u32 session_index;
+  u64 encoded_value;
+  u64 now_ns;
+  f64 remaining_seconds;
+  int rv_in;
+  int rv_out;
+
+  if (!shm_session || !nat_fo_shm_session_is_active (shm_session))
+    return -1;
+
+  now_ns = nat_fo_monotonic_time_ns ();
+  if (nat_fo_shm_session_is_expired (shm_session, now_ns))
+    return -1;
+
+  remaining_seconds =
+    (f64) (shm_session->expire_at_ns - now_ns) / (f64) NAT_FO_NSEC_PER_SEC;
+
+  pool_get_zero (nm->sessions, session);
+  session_index = session - nm->sessions;
+
+  session->proto = shm_session->proto;
+  session->internal_ip = shm_session->internal_ip;
+  session->internal_port = shm_session->internal_port;
+  session->public_ip = shm_session->public_ip;
+  session->public_port = shm_session->public_port;
+  session->remote_ip = shm_session->remote_ip;
+  session->remote_port = shm_session->remote_port;
+  session->generation = shm_session->generation;
+  session->shm_index = shm_index;
+  session->timer_id = (u8) (session->generation & NAT_FO_TIMER_ID_MASK);
+  session->exp_time = now + remaining_seconds;
+  session->timer_handle = TW (tw_timer_start) (
+    &nm->timer_wheel, session_index, session->timer_id,
+    nat_fo_timer_interval_ticks (remaining_seconds));
+
+  nat_fo_fill_in2out_key_from_session (session, &in2out_key);
+  nat_fo_fill_out2in_key_from_session (session, &out2in_key);
+  nat_fo_build_in2out_kv (&in2out_key, &in2out_kv);
+  nat_fo_build_out2in_kv (&out2in_key, &out2in_kv);
+  encoded_value = nat_fo_encode_session_value (session_index, session->generation);
+  in2out_kv.value = encoded_value;
+  out2in_kv.value = encoded_value;
+
+  rv_in = clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 1);
+  rv_out = clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 1);
+  if (rv_in || rv_out)
+    {
+      if (!rv_in)
+	(void) clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 0);
+      if (!rv_out)
+	(void) clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 0);
+      if (session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
+	TW (tw_timer_stop) (&nm->timer_wheel, session->timer_handle);
+      pool_put_index (nm->sessions, session_index);
+      return -1;
+    }
+
+  if (session_result)
+    *session_result = session;
+  return 0;
+}
+
+/*
+ * Удаляет сессию по индексу из обеих таблиц, shm и освобождает ее в pool.
  */
 static void
 nat_fo_session_delete_by_index_locked (u32 session_index, int stop_timer)
@@ -191,6 +418,7 @@ nat_fo_session_delete_by_index_locked (u32 session_index, int stop_timer)
   if (stop_timer && session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
     TW (tw_timer_stop) (&nm->timer_wheel, session->timer_handle);
 
+  nat_fo_shm_delete_session_locked (session->shm_index);
   session->timer_handle = NAT_FO_INVALID_TIMER_HANDLE;
   pool_put_index (nm->sessions, session_index);
 }
@@ -205,6 +433,32 @@ nat_fo_delete_sessions_vector_locked (u32 *session_indices, int stop_timers)
 
   for (i = 0; i < vec_len (session_indices); i++)
     nat_fo_session_delete_by_index_locked (session_indices[i], stop_timers);
+}
+
+/*
+ * Очищает runtime-сессии и durable shm под уже взятым session_lock.
+ */
+static void
+nat_fo_clear_sessions_locked (void)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u32 *session_indices = 0;
+  u32 session_index;
+
+  pool_foreach_index (session_index, nm->sessions)
+    vec_add1 (session_indices, session_index);
+  nat_fo_delete_sessions_vector_locked (session_indices, 1);
+  if (nm->shm_sessions)
+    clib_memset (nm->shm_sessions, 0,
+		 NAT_FO_SHM_MAX_SESSIONS * sizeof (nm->shm_sessions[0]));
+  if (nm->shm_header)
+    {
+      nm->shm_header->recovered_sessions = 0;
+      nm->shm_header->expired_sessions = 0;
+      nm->shm_header->next_port = nm->public_port_start;
+    }
+  nm->next_port = nm->public_port_start;
+  vec_free (session_indices);
 }
 
 /*
@@ -276,6 +530,120 @@ nat_fo_out2in_candidate_busy_locked (f64 now, const nat_fo_out2in_key_t *key)
 }
 
 /*
+ * Инициализирует persistent shm-регион для durable-сессий.
+ */
+static clib_error_t *
+nat_fo_shm_init (void)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  nat_fo_shm_header_t *header;
+  void *addr;
+  uword size = nat_fo_shm_size ();
+  int fd;
+
+  fd = shm_open (NAT_FO_SHM_PATH, O_CREAT | O_RDWR, 0600);
+  if (fd < 0)
+    return clib_error_return_unix (0, "shm_open(%s)", NAT_FO_SHM_PATH);
+
+  if (ftruncate (fd, size) < 0)
+    {
+      close (fd);
+      return clib_error_return_unix (0, "ftruncate(%s)", NAT_FO_SHM_PATH);
+    }
+
+  addr = mmap (0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (addr == MAP_FAILED)
+    {
+      close (fd);
+      return clib_error_return_unix (0, "mmap(%s)", NAT_FO_SHM_PATH);
+    }
+
+  nm->shm_fd = fd;
+  nm->shm_header = (nat_fo_shm_header_t *) addr;
+  nm->shm_sessions = (nat_fo_shm_session_t *) (nm->shm_header + 1);
+
+  header = nm->shm_header;
+  if (header->magic != NAT_FO_SHM_MAGIC ||
+      header->version != NAT_FO_SHM_VERSION ||
+      header->max_sessions != NAT_FO_SHM_MAX_SESSIONS)
+    {
+      clib_memset (addr, 0, size);
+      header->magic = NAT_FO_SHM_MAGIC;
+      header->version = NAT_FO_SHM_VERSION;
+      header->max_sessions = NAT_FO_SHM_MAX_SESSIONS;
+      header->next_session_generation = nm->next_session_generation;
+      header->next_port = nm->next_port;
+      header->recovered_sessions = 0;
+      header->expired_sessions = 0;
+    }
+  else
+    {
+      nm->next_session_generation = header->next_session_generation;
+      if (nm->next_session_generation == 0)
+	nm->next_session_generation = 1;
+      if (header->next_port >= nm->public_port_start &&
+	  header->next_port <= nm->public_port_end)
+	nm->next_port = header->next_port;
+      else
+	nm->next_port = nm->public_port_start;
+      header->next_port = nm->next_port;
+      header->next_session_generation = nm->next_session_generation;
+    }
+
+  return 0;
+}
+
+/*
+ * Поднимает runtime-индексы из durable shm, пропуская уже протухшие записи.
+ */
+static clib_error_t *
+nat_fo_recover_sessions_from_shm (vlib_main_t *vm)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u64 now_ns;
+  f64 now;
+  u32 recovered = 0;
+  u32 expired = 0;
+  u32 i;
+
+  if (!nm->shm_header || !nm->shm_sessions)
+    return 0;
+
+  now = vlib_time_now (vm);
+  now_ns = nat_fo_monotonic_time_ns ();
+
+  clib_spinlock_lock (&nm->session_lock);
+  for (i = 0; i < NAT_FO_SHM_MAX_SESSIONS; i++)
+    {
+      nat_fo_shm_session_t *shm_session = &nm->shm_sessions[i];
+
+      if (!nat_fo_shm_session_is_active (shm_session))
+	continue;
+
+      if (nat_fo_shm_session_is_expired (shm_session, now_ns))
+	{
+	  nat_fo_shm_clear_session (shm_session);
+	  expired++;
+	  continue;
+	}
+
+      if (nat_fo_install_runtime_session_from_shm_locked (i, now, 0))
+	{
+	  nat_fo_shm_clear_session (shm_session);
+	  expired++;
+	  continue;
+	}
+
+      recovered++;
+    }
+  clib_spinlock_unlock (&nm->session_lock);
+
+  nm->shm_header->recovered_sessions = recovered;
+  nm->shm_header->expired_sessions = expired;
+  return 0;
+}
+
+/*
  * Возвращает существующую outbound-сессию или создает новую.
  */
 int
@@ -311,13 +679,10 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
     {
       nat_fo_out2in_key_t out2in_key;
       nat_fo_session_t *session;
-      clib_bihash_kv_24_8_t in2out_kv;
-      clib_bihash_kv_24_8_t out2in_kv;
-      u32 session_index;
-      u64 encoded_value;
-      int rv_in;
-      int rv_out;
+      u32 generation;
+      u32 shm_index;
       u16 selected_public_port;
+      u64 expire_at_ns;
 
       if (nat_fo_reserve_public_port (&selected_public_port))
 	continue;
@@ -331,45 +696,27 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
       if (nat_fo_out2in_candidate_busy_locked (now, &out2in_key))
 	continue;
 
-      pool_get_zero (nm->sessions, session);
-      session_index = session - nm->sessions;
+      shm_index = nat_fo_shm_alloc_session_slot_locked ();
+      if (shm_index == NAT_FO_INVALID_SHM_INDEX)
+	break;
 
-      nm->next_session_generation++;
-      if (nm->next_session_generation == 0)
-	nm->next_session_generation++;
+      generation = ++nm->next_session_generation;
+      if (generation == 0)
+	generation = ++nm->next_session_generation;
+      if (nm->shm_header)
+	nm->shm_header->next_session_generation = nm->next_session_generation;
 
-      session->proto = proto;
-      session->internal_ip = internal_ip;
-      session->internal_port = internal_port;
-      session->public_ip = nm->public_addr;
-      session->public_port = selected_public_port;
-      session->remote_ip = remote_ip;
-      session->remote_port = remote_port;
-      session->generation = nm->next_session_generation;
-      session->timer_id = (u8) (session->generation & NAT_FO_TIMER_ID_MASK);
-      session->exp_time = now + NAT_FO_TTL;
-      session->timer_handle = TW (tw_timer_start) (
-	&nm->timer_wheel, session_index, session->timer_id,
-	nat_fo_timer_interval_ticks ());
+      expire_at_ns = nat_fo_monotonic_time_ns () +
+		     ((u64) NAT_FO_TTL * NAT_FO_NSEC_PER_SEC);
+      nat_fo_shm_write_session_locked (shm_index, proto, internal_ip,
+				       internal_port, nm->public_addr,
+				       selected_public_port, remote_ip,
+				       remote_port, generation, expire_at_ns);
 
-      nat_fo_build_in2out_kv (&in2out_key, &in2out_kv);
-      nat_fo_build_out2in_kv (&out2in_key, &out2in_kv);
-      encoded_value =
-	nat_fo_encode_session_value (session_index, session->generation);
-      in2out_kv.value = encoded_value;
-      out2in_kv.value = encoded_value;
-
-      rv_in = clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 1);
-      rv_out = clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 1);
-      if (rv_in || rv_out)
+      if (nat_fo_install_runtime_session_from_shm_locked (shm_index, now,
+						  &session))
 	{
-	  if (!rv_in)
-	    (void) clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 0);
-	  if (!rv_out)
-	    (void) clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 0);
-	  if (session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
-	    TW (tw_timer_stop) (&nm->timer_wheel, session->timer_handle);
-	  pool_put_index (nm->sessions, session_index);
+	  nat_fo_shm_delete_session_locked (shm_index);
 	  continue;
 	}
 
@@ -388,9 +735,9 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
  */
 int
 nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
-		       u16 public_port, ip4_address_t remote_ip,
-		       u16 remote_port, ip4_address_t *internal_ip,
-		       u16 *internal_port)
+	       u16 public_port, ip4_address_t remote_ip,
+	       u16 remote_port, ip4_address_t *internal_ip,
+	       u16 *internal_port)
 {
   nat_fo_main_t *nm = &nat_fo_main;
   nat_fo_out2in_key_t out2in_key = {
@@ -443,17 +790,44 @@ clib_error_t *
 nat_fo_clear_sessions (void)
 {
   nat_fo_main_t *nm = &nat_fo_main;
-  u32 *session_indices = 0;
-  u32 session_index;
 
   clib_spinlock_lock (&nm->session_lock);
-  pool_foreach_index (session_index, nm->sessions)
-    vec_add1 (session_indices, session_index);
-  nat_fo_delete_sessions_vector_locked (session_indices, 1);
+  nat_fo_clear_sessions_locked ();
   clib_spinlock_unlock (&nm->session_lock);
 
-  vec_free (session_indices);
   return 0;
+}
+
+/*
+ * Полностью пересоздает durable shm-сегмент для тестирования recovery.
+ */
+clib_error_t *
+nat_fo_shm_recreate (void)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  clib_error_t *err;
+  int rv;
+
+  clib_spinlock_lock (&nm->session_lock);
+  nat_fo_clear_sessions_locked ();
+  if (nm->shm_header)
+    munmap (nm->shm_header, nat_fo_shm_size ());
+  if (nm->shm_fd >= 0)
+    close (nm->shm_fd);
+  nm->shm_header = 0;
+  nm->shm_sessions = 0;
+  nm->shm_fd = -1;
+
+  rv = shm_unlink (NAT_FO_SHM_PATH);
+  if (rv < 0 && errno != ENOENT)
+    {
+      clib_spinlock_unlock (&nm->session_lock);
+      return clib_error_return_unix (0, "shm_unlink(%s)", NAT_FO_SHM_PATH);
+    }
+
+  err = nat_fo_shm_init ();
+  clib_spinlock_unlock (&nm->session_lock);
+  return err;
 }
 
 /*
@@ -541,12 +915,17 @@ nat_fo_timer_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 }
 
 /*
- * Инициализирует таблицы сессий и фоновый процесс очистки timer wheel.
+ * Инициализирует runtime-индексы и восстанавливает их из durable shm.
  */
 clib_error_t *
 nat_fo_session_subsystem_init (vlib_main_t *vm)
 {
   nat_fo_main_t *nm = &nat_fo_main;
+  clib_error_t *err;
+
+  err = nat_fo_shm_init ();
+  if (err)
+    return err;
 
   clib_bihash_init_24_8 (&nm->in2out, "nat_fo-in2out", NAT_FO_IN2OUT_BUCKETS,
 			 NAT_FO_BIHASH_MEMORY);
@@ -555,6 +934,11 @@ nat_fo_session_subsystem_init (vlib_main_t *vm)
 
   TW (tw_timer_wheel_init) (&nm->timer_wheel, 0, 1.0, ~0);
   nm->timer_wheel.last_run_time = vlib_time_now (vm);
+
+  err = nat_fo_recover_sessions_from_shm (vm);
+  if (err)
+    return err;
+
   nm->timer_process_node_index =
     vlib_process_create (vm, "nat-fo-timer-process", nat_fo_timer_process, 16);
   if (nm->timer_process_node_index == ~0)

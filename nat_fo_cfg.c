@@ -109,6 +109,8 @@ nat_fo_set_port_range (u16 start, u16 end)
   nm->public_port_start = start;
   nm->public_port_end = end;
   nm->next_port = start;
+  if (nm->shm_header)
+    nm->shm_header->next_port = start;
   clib_spinlock_unlock (&nm->port_lock);
 
   return 0;

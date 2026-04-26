@@ -34,6 +34,11 @@
 #define NAT_FO_DEFAULT_PORT_START 10000
 #define NAT_FO_DEFAULT_PORT_END 60000
 #define NAT_FO_INVALID_TIMER_HANDLE (~0u)
+#define NAT_FO_INVALID_SHM_INDEX (~0u)
+#define NAT_FO_SHM_MAGIC 0x4e464f53
+#define NAT_FO_SHM_VERSION 1
+#define NAT_FO_SHM_PATH "/nat_fo_sessions"
+#define NAT_FO_SHM_MAX_SESSIONS 65536
 
 typedef struct
 {
@@ -64,9 +69,41 @@ typedef struct
   u16 remote_port;
   u32 generation;
   u32 timer_handle;
+  u32 shm_index;
   u8 timer_id;
   f64 exp_time;
 } nat_fo_session_t;
+
+typedef struct
+{
+  u8 in_use;
+  u8 proto;
+  u16 reserved0;
+  ip4_address_t internal_ip;
+  u16 internal_port;
+  u16 reserved1;
+  ip4_address_t public_ip;
+  u16 public_port;
+  u16 reserved2;
+  ip4_address_t remote_ip;
+  u16 remote_port;
+  u16 reserved3;
+  u32 generation;
+  u64 expire_at_ns;
+} nat_fo_shm_session_t;
+
+typedef struct
+{
+  u32 magic;
+  u32 version;
+  u32 max_sessions;
+  u32 reserved0;
+  u32 next_session_generation;
+  u32 recovered_sessions;
+  u32 expired_sessions;
+  u16 next_port;
+  u16 reserved1;
+} nat_fo_shm_header_t;
 
 typedef struct
 {
@@ -93,6 +130,9 @@ typedef struct
   u16 next_port;
   u32 next_session_generation;
   u32 timer_process_node_index;
+  nat_fo_shm_header_t *shm_header;
+  nat_fo_shm_session_t *shm_sessions;
+  int shm_fd;
 
   u8 *inside_if_enabled;
   u8 *outside_if_enabled;
@@ -118,6 +158,7 @@ clib_error_t *nat_fo_set_port_range (u16 start, u16 end);
 clib_error_t *nat_fo_set_inside_interface (u32 sw_if_index, u8 enable);
 clib_error_t *nat_fo_set_outside_interface (u32 sw_if_index, u8 enable);
 clib_error_t *nat_fo_clear_sessions (void);
+clib_error_t *nat_fo_shm_recreate (void);
 void nat_fo_get_stats (nat_fo_stats_t *stats);
 
 #endif
