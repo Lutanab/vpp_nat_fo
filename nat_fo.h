@@ -26,7 +26,7 @@
 /*
  * Параметры периодичности фоновой очистки истекших таймеров.
  */
-#define NAT_FO_TIMER_POLL_INTERVAL 0.1
+#define NAT_FO_TIMER_POLL_INTERVAL 1.0
 
 /*
  * Диапазон публичных портов по умолчанию.
@@ -71,6 +71,10 @@ typedef struct
   u32 timer_handle;
   u32 shm_index;
   u8 timer_id;
+  ip_csum_t l3_csum_delta_i2o;
+  ip_csum_t l3_csum_delta_o2i;
+  ip_csum_t l4_csum_delta_i2o;
+  ip_csum_t l4_csum_delta_o2i;
   f64 exp_time;
 } nat_fo_session_t;
 
@@ -144,11 +148,14 @@ extern nat_fo_main_t nat_fo_main;
 int nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
 				   u16 internal_port, ip4_address_t remote_ip,
 				   u16 remote_port, ip4_address_t *public_ip,
-				   u16 *public_port);
+				   u16 *public_port,
+				   ip_csum_t *l3_csum_delta,
+				   ip_csum_t *l4_csum_delta);
 int nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
 			   u16 public_port, ip4_address_t remote_ip,
 			   u16 remote_port, ip4_address_t *internal_ip,
-			   u16 *internal_port);
+			   u16 *internal_port, ip_csum_t *l3_csum_delta,
+			   ip_csum_t *l4_csum_delta);
 clib_error_t *nat_fo_session_subsystem_init (vlib_main_t *vm);
 uword nat_fo_timer_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 			    vlib_frame_t *f);

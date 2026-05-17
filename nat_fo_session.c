@@ -72,6 +72,37 @@ nat_fo_fill_out2in_key_from_session (const nat_fo_session_t *session,
 }
 
 /*
+ * Предварительно вычисляет checksum-дельты для обоих направлений NAT.
+ */
+static_always_inline void
+nat_fo_session_calc_csum_deltas (nat_fo_session_t *session)
+{
+  ip_csum_t delta;
+  u16 internal_port_net = clib_host_to_net_u16 (session->internal_port);
+  u16 public_port_net = clib_host_to_net_u16 (session->public_port);
+
+  delta = 0;
+  delta = ip_csum_add_even (delta, session->public_ip.as_u32);
+  delta = ip_csum_sub_even (delta, session->internal_ip.as_u32);
+  session->l3_csum_delta_i2o = delta;
+
+  delta = 0;
+  delta = ip_csum_add_even (delta, session->internal_ip.as_u32);
+  delta = ip_csum_sub_even (delta, session->public_ip.as_u32);
+  session->l3_csum_delta_o2i = delta;
+
+  delta = 0;
+  delta = ip_csum_add_even (delta, public_port_net);
+  delta = ip_csum_sub_even (delta, internal_port_net);
+  session->l4_csum_delta_i2o = delta;
+
+  delta = 0;
+  delta = ip_csum_add_even (delta, internal_port_net);
+  delta = ip_csum_sub_even (delta, public_port_net);
+  session->l4_csum_delta_o2i = delta;
+}
+
+/*
  * Кодирует индекс и generation сессии в 64-битное значение hash-таблицы.
  */
 static_always_inline u64
@@ -112,6 +143,83 @@ nat_fo_timer_interval_ticks (f64 interval_seconds)
 {
   u64 ticks = (u64) clib_max (interval_seconds, 1.0);
   return ticks == 0 ? 1 : ticks;
+}
+
+/*
+ * Проверяет, что сохраненный handle все еще указывает на живой timer-wheel
+ * элемент. tw_timer_stop() assert-ится на уже освобожденном handle, поэтому
+ * все внешние остановки идут через этот guard.
+ */
+static_always_inline int
+nat_fo_timer_handle_matches_session (nat_fo_main_t *nm, u32 timer_handle,
+				     u32 session_index, u8 timer_id)
+{
+  TWT (tw_timer) *timer;
+  u32 expected_user_handle;
+
+  expected_user_handle =
+    ((u32) timer_id << (32 - NAT_FO_TIMER_ID_BITS)) | session_index;
+
+  if (timer_handle == NAT_FO_INVALID_TIMER_HANDLE ||
+      timer_handle >= vec_len (nm->timer_wheel.timers) ||
+      TW (tw_timer_handle_is_free) (&nm->timer_wheel, timer_handle))
+    return 0;
+
+  timer = pool_elt_at_index (nm->timer_wheel.timers, timer_handle);
+  return timer->user_handle == expected_user_handle;
+}
+
+static_always_inline int
+nat_fo_session_timer_is_active (nat_fo_main_t *nm, nat_fo_session_t *session,
+				u32 session_index, u32 timer_handle)
+{
+  if (session->timer_id >= NAT_FO_TIMER_ID_MASK + 1)
+    return 0;
+  return timer_handle != NAT_FO_INVALID_TIMER_HANDLE &&
+	 nat_fo_timer_handle_matches_session (nm, timer_handle, session_index,
+					      session->timer_id);
+}
+
+/*
+ * Останавливает timer сессии, если он все еще активен, и всегда инвалидирует
+ * handle в сессии. Если handle уже stale/free, stop намеренно пропускается:
+ * для clear/delete это уже желаемое состояние.
+ */
+static_always_inline void
+nat_fo_session_stop_timer_locked (nat_fo_session_t *session)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u32 timer_handle = session->timer_handle;
+  u32 session_index = session - nm->sessions;
+
+  session->timer_handle = NAT_FO_INVALID_TIMER_HANDLE;
+  if (nat_fo_session_timer_is_active (nm, session, session_index,
+				      timer_handle))
+    TW (tw_timer_stop) (&nm->timer_wheel, timer_handle);
+}
+
+/*
+ * Синхронизирует timer-wheel запись с runtime-сессией. В нормальном случае
+ * обновляет существующий timer, но если handle оказался stale/free, создает
+ * новый timer для живой сессии.
+ */
+static_always_inline void
+nat_fo_session_refresh_timer_locked (nat_fo_session_t *session, u64 interval)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u32 timer_handle = session->timer_handle;
+  u32 session_index = session - nm->sessions;
+
+  if (nat_fo_session_timer_is_active (nm, session, session_index,
+				      timer_handle))
+    {
+      TW (tw_timer_update) (&nm->timer_wheel, timer_handle, interval);
+      return;
+    }
+
+  session->timer_handle =
+    TW (tw_timer_start) (&nm->timer_wheel, session_index, session->timer_id,
+			 interval);
 }
 
 /*
@@ -307,9 +415,8 @@ nat_fo_refresh_session_locked (nat_fo_session_t *session, f64 now)
   if (shm_session && nat_fo_shm_session_is_active (shm_session))
     shm_session->expire_at_ns = expire_at_ns;
 
-  if (session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
-    TW (tw_timer_update) (&nat_fo_main.timer_wheel, session->timer_handle,
-			  nat_fo_timer_interval_ticks (NAT_FO_TTL));
+  nat_fo_session_refresh_timer_locked (session,
+				       nat_fo_timer_interval_ticks (NAT_FO_TTL));
 }
 
 /*
@@ -356,6 +463,7 @@ nat_fo_install_runtime_session_from_shm_locked (u32 shm_index, f64 now,
   session->generation = shm_session->generation;
   session->shm_index = shm_index;
   session->timer_id = (u8) (session->generation & NAT_FO_TIMER_ID_MASK);
+  nat_fo_session_calc_csum_deltas (session);
   session->exp_time = now + remaining_seconds;
   session->timer_handle = TW (tw_timer_start) (
     &nm->timer_wheel, session_index, session->timer_id,
@@ -377,8 +485,7 @@ nat_fo_install_runtime_session_from_shm_locked (u32 shm_index, f64 now,
 	(void) clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 0);
       if (!rv_out)
 	(void) clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 0);
-      if (session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
-	TW (tw_timer_stop) (&nm->timer_wheel, session->timer_handle);
+      nat_fo_session_stop_timer_locked (session);
       pool_put_index (nm->sessions, session_index);
       return -1;
     }
@@ -415,11 +522,12 @@ nat_fo_session_delete_by_index_locked (u32 session_index, int stop_timer)
   (void) clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 0);
   (void) clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 0);
 
-  if (stop_timer && session->timer_handle != NAT_FO_INVALID_TIMER_HANDLE)
-    TW (tw_timer_stop) (&nm->timer_wheel, session->timer_handle);
+  if (stop_timer)
+    nat_fo_session_stop_timer_locked (session);
+  else
+    session->timer_handle = NAT_FO_INVALID_TIMER_HANDLE;
 
   nat_fo_shm_delete_session_locked (session->shm_index);
-  session->timer_handle = NAT_FO_INVALID_TIMER_HANDLE;
   pool_put_index (nm->sessions, session_index);
 }
 
@@ -466,7 +574,9 @@ nat_fo_clear_sessions_locked (void)
  */
 static int
 nat_fo_lookup_outbound_locked (f64 now, const nat_fo_in2out_key_t *key,
-			       ip4_address_t *public_ip, u16 *public_port)
+			       ip4_address_t *public_ip, u16 *public_port,
+			       ip_csum_t *l3_csum_delta,
+			       ip_csum_t *l4_csum_delta)
 {
   nat_fo_main_t *nm = &nat_fo_main;
   clib_bihash_kv_24_8_t search_kv;
@@ -494,6 +604,8 @@ nat_fo_lookup_outbound_locked (f64 now, const nat_fo_in2out_key_t *key,
   nat_fo_refresh_session_locked (session, now);
   *public_ip = session->public_ip;
   *public_port = session->public_port;
+  *l3_csum_delta = session->l3_csum_delta_i2o;
+  *l4_csum_delta = session->l4_csum_delta_i2o;
   return 0;
 }
 
@@ -650,7 +762,8 @@ int
 nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
 			       u16 internal_port, ip4_address_t remote_ip,
 			       u16 remote_port, ip4_address_t *public_ip,
-			       u16 *public_port)
+			       u16 *public_port, ip_csum_t *l3_csum_delta,
+			       ip_csum_t *l4_csum_delta)
 {
   nat_fo_main_t *nm = &nat_fo_main;
   nat_fo_in2out_key_t in2out_key = {
@@ -668,7 +781,8 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
 
   clib_spinlock_lock (&nm->session_lock);
 
-  if (!nat_fo_lookup_outbound_locked (now, &in2out_key, public_ip, public_port))
+  if (!nat_fo_lookup_outbound_locked (now, &in2out_key, public_ip, public_port,
+				      l3_csum_delta, l4_csum_delta))
     {
       clib_spinlock_unlock (&nm->session_lock);
       return 0;
@@ -722,6 +836,8 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
 
       *public_ip = session->public_ip;
       *public_port = session->public_port;
+      *l3_csum_delta = session->l3_csum_delta_i2o;
+      *l4_csum_delta = session->l4_csum_delta_i2o;
       clib_spinlock_unlock (&nm->session_lock);
       return 0;
     }
@@ -737,7 +853,8 @@ int
 nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
 	       u16 public_port, ip4_address_t remote_ip,
 	       u16 remote_port, ip4_address_t *internal_ip,
-	       u16 *internal_port)
+	       u16 *internal_port, ip_csum_t *l3_csum_delta,
+	       ip_csum_t *l4_csum_delta)
 {
   nat_fo_main_t *nm = &nat_fo_main;
   nat_fo_out2in_key_t out2in_key = {
@@ -779,6 +896,8 @@ nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
   nat_fo_refresh_session_locked (session, now);
   *internal_ip = session->internal_ip;
   *internal_port = session->internal_port;
+  *l3_csum_delta = session->l3_csum_delta_o2i;
+  *l4_csum_delta = session->l4_csum_delta_o2i;
   clib_spinlock_unlock (&nm->session_lock);
   return 0;
 }

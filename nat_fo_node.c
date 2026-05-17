@@ -84,23 +84,33 @@ nat_fo_get_l4_ports (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
  * Пересчитывает контрольные суммы после NAT-перезаписи адресов и портов.
  */
 static_always_inline void
-nat_fo_fix_checksums (vlib_main_t *vm, vlib_buffer_t *b, ip4_header_t *ip4,
-		      u16 old_udp_checksum)
+nat_fo_fix_checksums (vlib_buffer_t *b, ip4_header_t *ip4, u16 old_udp_checksum,
+		      ip_csum_t l3_csum_delta, ip_csum_t l4_csum_delta)
 {
-  ip4->checksum = 0;
-  ip4->checksum = ip4_header_checksum (ip4);
+  ip_csum_t ip_sum = ip4->checksum;
+
+  ip_sum = ip_csum_sub_even (ip_sum, l3_csum_delta);
+  ip4->checksum = ip_csum_fold (ip_sum);
+  if (ip4->checksum == 0xffff)
+    ip4->checksum = 0;
 
   if (ip4->protocol == IP_PROTOCOL_TCP)
     {
       tcp_header_t *tcp = ip4_next_header (ip4);
-      tcp->checksum = 0;
-      tcp->checksum = ip4_tcp_udp_compute_checksum (vm, b, ip4);
+      ip_csum_t tcp_sum = tcp->checksum;
+
+      tcp_sum = ip_csum_sub_even (tcp_sum, l3_csum_delta);
+      tcp_sum = ip_csum_sub_even (tcp_sum, l4_csum_delta);
+      tcp->checksum = ip_csum_fold (tcp_sum);
     }
   else if (ip4->protocol == IP_PROTOCOL_UDP && old_udp_checksum != 0)
     {
       udp_header_t *udp = ip4_next_header (ip4);
-      udp->checksum = 0;
-      udp->checksum = ip4_tcp_udp_compute_checksum (vm, b, ip4);
+      ip_csum_t udp_sum = udp->checksum;
+
+      udp_sum = ip_csum_sub_even (udp_sum, l3_csum_delta);
+      udp_sum = ip_csum_sub_even (udp_sum, l4_csum_delta);
+      udp->checksum = ip_csum_fold (udp_sum);
       if (udp->checksum == 0)
 	udp->checksum = 0xffff;
     }
@@ -139,6 +149,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
       u16 old_udp_checksum;
       ip4_address_t translated_ip;
       u16 translated_port;
+      ip_csum_t l3_csum_delta;
+      ip_csum_t l4_csum_delta;
       int rv;
 
       vnet_feature_next_u16 (next, b[0]);
@@ -172,8 +184,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	  rv = nat_fo_get_or_create_outbound (
 	    now, ip4->protocol, ip4->src_address,
 	    clib_net_to_host_u16 (*src_port), ip4->dst_address,
-	    clib_net_to_host_u16 (*dst_port), &translated_ip,
-	    &translated_port);
+	    clib_net_to_host_u16 (*dst_port), &translated_ip, &translated_port,
+	    &l3_csum_delta, &l4_csum_delta);
 	  if (PREDICT_FALSE (rv))
 	    {
 	      b[0]->error = node->errors[NAT_FO_ERROR_MISS];
@@ -191,7 +203,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 				   clib_net_to_host_u16 (*dst_port),
 				   ip4->src_address,
 				   clib_net_to_host_u16 (*src_port),
-				   &translated_ip, &translated_port);
+				   &translated_ip, &translated_port,
+				   &l3_csum_delta, &l4_csum_delta);
 	  if (PREDICT_FALSE (rv))
 	    {
 	      b[0]->error = node->errors[NAT_FO_ERROR_MISS];
@@ -203,7 +216,8 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	  *dst_port = clib_host_to_net_u16 (translated_port);
 	}
 
-      nat_fo_fix_checksums (vm, b[0], ip4, old_udp_checksum);
+      nat_fo_fix_checksums (b[0], ip4, old_udp_checksum, l3_csum_delta,
+			    l4_csum_delta);
 
     next_packet:
       b++;
