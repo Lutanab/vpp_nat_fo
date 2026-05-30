@@ -93,25 +93,3 @@ nat_fo_set_public_addr (ip4_address_t addr)
   nm->public_addr_set = 1;
   return 0;
 }
-
-/*
- * Настраивает диапазон публичных портов для выделения сессиям.
- */
-clib_error_t *
-nat_fo_set_port_range (u16 start, u16 end)
-{
-  nat_fo_main_t *nm = &nat_fo_main;
-
-  if (start == 0 || end == 0 || start > end)
-    return clib_error_return (0, "invalid port range %u-%u", start, end);
-
-  clib_spinlock_lock (&nm->port_lock);
-  nm->public_port_start = start;
-  nm->public_port_end = end;
-  nm->next_port = start;
-  if (nm->shm_header)
-    nm->shm_header->next_port = start;
-  clib_spinlock_unlock (&nm->port_lock);
-
-  return 0;
-}

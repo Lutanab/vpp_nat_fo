@@ -28,17 +28,13 @@
  */
 #define NAT_FO_TIMER_POLL_INTERVAL 1.0
 
-/*
- * Диапазон публичных портов по умолчанию.
- */
-#define NAT_FO_DEFAULT_PORT_START 10000
-#define NAT_FO_DEFAULT_PORT_END 60000
 #define NAT_FO_INVALID_TIMER_HANDLE (~0u)
 #define NAT_FO_INVALID_SHM_INDEX (~0u)
 #define NAT_FO_SHM_MAGIC 0x4e464f53
-#define NAT_FO_SHM_VERSION 1
+#define NAT_FO_SHM_VERSION 2
 #define NAT_FO_SHM_PATH "/nat_fo_sessions"
 #define NAT_FO_SHM_MAX_SESSIONS 65536
+#define NAT_FO_SESSION_LOCK_BUCKETS 1024
 
 typedef struct
 {
@@ -60,7 +56,11 @@ typedef struct
 
 typedef struct
 {
+  u8 in_use;
+  u8 timer_id;
+  u16 reserved0;
   u8 proto;
+  u8 reserved1[3];
   ip4_address_t internal_ip;
   u16 internal_port;
   ip4_address_t public_ip;
@@ -70,7 +70,6 @@ typedef struct
   u32 generation;
   u32 timer_handle;
   u32 shm_index;
-  u8 timer_id;
   ip_csum_t l3_csum_delta_i2o;
   ip_csum_t l3_csum_delta_o2i;
   ip_csum_t l4_csum_delta_i2o;
@@ -105,8 +104,7 @@ typedef struct
   u32 next_session_generation;
   u32 recovered_sessions;
   u32 expired_sessions;
-  u16 next_port;
-  u16 reserved1;
+  u32 reserved1;
 } nat_fo_shm_header_t;
 
 typedef struct
@@ -117,21 +115,29 @@ typedef struct
 
 typedef struct
 {
+  ip4_address_t internal_ip;
+  ip4_address_t public_ip;
+} nat_fo_addr_mapping_t;
+
+typedef struct
+{
   vlib_main_t *vlib_main;
   vnet_main_t *vnet_main;
 
   clib_bihash_24_8_t in2out;
   clib_bihash_24_8_t out2in;
   nat_fo_session_t *sessions;
+  u8 *session_in_use;
+  u32 *session_generations;
   TWT (tw_timer_wheel) timer_wheel;
-  clib_spinlock_t session_lock;
+  clib_spinlock_t *session_locks;
 
-  clib_spinlock_t port_lock;
+  clib_spinlock_t create_lock;
+  clib_spinlock_t pool_alloc_lock;
+  clib_spinlock_t timer_lock;
   ip4_address_t public_addr;
   u8 public_addr_set;
-  u16 public_port_start;
-  u16 public_port_end;
-  u16 next_port;
+  nat_fo_addr_mapping_t *addr_mappings;
   u32 next_session_generation;
   u32 timer_process_node_index;
   nat_fo_shm_header_t *shm_header;
@@ -156,12 +162,16 @@ int nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
 			   u16 remote_port, ip4_address_t *internal_ip,
 			   u16 *internal_port, ip_csum_t *l3_csum_delta,
 			   ip_csum_t *l4_csum_delta);
+int nat_fo_alloc_outbound_translation (const nat_fo_in2out_key_t *key,
+				       ip4_address_t *public_ip,
+				       u16 *public_port);
+clib_error_t *nat_fo_set_addr_mapping (ip4_address_t internal_ip,
+				       ip4_address_t public_ip, u8 enable);
 clib_error_t *nat_fo_session_subsystem_init (vlib_main_t *vm);
 uword nat_fo_timer_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
 			    vlib_frame_t *f);
 
 clib_error_t *nat_fo_set_public_addr (ip4_address_t addr);
-clib_error_t *nat_fo_set_port_range (u16 start, u16 end);
 clib_error_t *nat_fo_set_inside_interface (u32 sw_if_index, u8 enable);
 clib_error_t *nat_fo_set_outside_interface (u32 sw_if_index, u8 enable);
 clib_error_t *nat_fo_clear_sessions (void);

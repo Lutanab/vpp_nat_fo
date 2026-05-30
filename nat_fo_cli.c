@@ -24,28 +24,48 @@ VLIB_CLI_COMMAND (nat_fo_set_public_addr_command, static) = {
 };
 
 static clib_error_t *
-nat_fo_set_port_range_command_fn (vlib_main_t *vm, unformat_input_t *input,
-				  vlib_cli_command_t *cmd)
+nat_fo_map_command_fn (vlib_main_t *vm, unformat_input_t *input,
+		       vlib_cli_command_t *cmd)
 {
   CLIB_UNUSED (vlib_main_t * _) = vm;
   CLIB_UNUSED (vlib_cli_command_t * __) = cmd;
-  u32 start;
-  u32 end;
+  ip4_address_t internal_ip;
+  ip4_address_t public_ip;
+  u8 internal_set = 0;
+  u8 public_set = 0;
+  u8 enable = 1;
 
-  if (!unformat (input, "%u %u", &start, &end))
-    return clib_error_return (0,
-			      "usage: nat_fo set port-range <start> <end>");
+  clib_memset (&internal_ip, 0, sizeof (internal_ip));
+  clib_memset (&public_ip, 0, sizeof (public_ip));
 
-  if (start > 65535 || end > 65535)
-    return clib_error_return (0, "ports must be in range 1..65535");
+  while (unformat_check_input (input) != UNFORMAT_END_OF_INPUT)
+    {
+      if (unformat (input, "internal %U", unformat_ip4_address, &internal_ip))
+	internal_set = 1;
+      else if (unformat (input, "public %U", unformat_ip4_address, &public_ip))
+	public_set = 1;
+      else if (unformat (input, "external %U", unformat_ip4_address,
+			 &public_ip))
+	public_set = 1;
+      else if (unformat (input, "disable"))
+	enable = 0;
+      else
+	break;
+    }
 
-  return nat_fo_set_port_range ((u16) start, (u16) end);
+  if (!internal_set || (enable && !public_set))
+    return clib_error_return (
+      0,
+      "usage: nat_fo map internal <ip4-addr> <public|external> <ip4-addr> [disable]");
+
+  return nat_fo_set_addr_mapping (internal_ip, public_ip, enable);
 }
 
-VLIB_CLI_COMMAND (nat_fo_set_port_range_command, static) = {
-  .path = "nat_fo set port-range",
-  .short_help = "nat_fo set port-range <start-port> <end-port>",
-  .function = nat_fo_set_port_range_command_fn,
+VLIB_CLI_COMMAND (nat_fo_map_command, static) = {
+  .path = "nat_fo map",
+  .short_help =
+    "nat_fo map internal <ip4-addr> <public|external> <ip4-addr> [disable]",
+  .function = nat_fo_map_command_fn,
 };
 
 static clib_error_t *
@@ -135,6 +155,7 @@ show_nat_fo_command_fn (vlib_main_t *vm, unformat_input_t *input,
   CLIB_UNUSED (unformat_input_t * _) = input;
   CLIB_UNUSED (vlib_cli_command_t * __) = cmd;
   nat_fo_main_t *nm = &nat_fo_main;
+  nat_fo_addr_mapping_t *mapping;
   nat_fo_stats_t stats;
 
   nat_fo_get_stats (&stats);
@@ -142,8 +163,14 @@ show_nat_fo_command_fn (vlib_main_t *vm, unformat_input_t *input,
   vlib_cli_output (
     vm, "nat_fo public-addr: %s%U", nm->public_addr_set ? "" : "(not set) ",
     format_ip4_address, &nm->public_addr);
-  vlib_cli_output (vm, "nat_fo port-range: %u-%u next=%u", nm->public_port_start,
-		   nm->public_port_end, nm->next_port);
+  vlib_cli_output (vm,
+		   "nat_fo port-mode: identity (public port = internal port)");
+  vec_foreach (mapping, nm->addr_mappings)
+    {
+      vlib_cli_output (vm, "nat_fo map: %U -> %U", format_ip4_address,
+		       &mapping->internal_ip, format_ip4_address,
+		       &mapping->public_ip);
+    }
   if (nm->shm_header)
     vlib_cli_output (vm,
 		     "nat_fo shm: path=%s slots=%u recovered=%u expired=%u",

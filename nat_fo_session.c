@@ -145,6 +145,46 @@ nat_fo_timer_interval_ticks (f64 interval_seconds)
   return ticks == 0 ? 1 : ticks;
 }
 
+static_always_inline u32
+nat_fo_session_lock_bucket (u32 session_index)
+{
+  return session_index % NAT_FO_SESSION_LOCK_BUCKETS;
+}
+
+static_always_inline void
+nat_fo_session_lock (u32 session_index)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  clib_spinlock_lock (&nm->session_locks[nat_fo_session_lock_bucket (session_index)]);
+}
+
+static_always_inline void
+nat_fo_session_unlock (u32 session_index)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  clib_spinlock_unlock (&nm->session_locks[nat_fo_session_lock_bucket (session_index)]);
+}
+
+static void
+nat_fo_lock_all_sessions (void)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u32 i;
+
+  for (i = 0; i < NAT_FO_SESSION_LOCK_BUCKETS; i++)
+    clib_spinlock_lock (&nm->session_locks[i]);
+}
+
+static void
+nat_fo_unlock_all_sessions (void)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u32 i = NAT_FO_SESSION_LOCK_BUCKETS;
+
+  while (i > 0)
+    clib_spinlock_unlock (&nm->session_locks[--i]);
+}
+
 /*
  * Проверяет, что сохраненный handle все еще указывает на живой timer-wheel
  * элемент. tw_timer_stop() assert-ится на уже освобожденном handle, поэтому
@@ -193,9 +233,11 @@ nat_fo_session_stop_timer_locked (nat_fo_session_t *session)
   u32 session_index = session - nm->sessions;
 
   session->timer_handle = NAT_FO_INVALID_TIMER_HANDLE;
+  clib_spinlock_lock (&nm->timer_lock);
   if (nat_fo_session_timer_is_active (nm, session, session_index,
 				      timer_handle))
     TW (tw_timer_stop) (&nm->timer_wheel, timer_handle);
+  clib_spinlock_unlock (&nm->timer_lock);
 }
 
 /*
@@ -210,16 +252,19 @@ nat_fo_session_refresh_timer_locked (nat_fo_session_t *session, u64 interval)
   u32 timer_handle = session->timer_handle;
   u32 session_index = session - nm->sessions;
 
+  clib_spinlock_lock (&nm->timer_lock);
   if (nat_fo_session_timer_is_active (nm, session, session_index,
 				      timer_handle))
     {
       TW (tw_timer_update) (&nm->timer_wheel, timer_handle, interval);
+      clib_spinlock_unlock (&nm->timer_lock);
       return;
     }
 
   session->timer_handle =
     TW (tw_timer_start) (&nm->timer_wheel, session_index, session->timer_id,
 			 interval);
+  clib_spinlock_unlock (&nm->timer_lock);
 }
 
 /*
@@ -274,61 +319,86 @@ nat_fo_get_shm_session (u32 shm_index)
   return &nm->shm_sessions[shm_index];
 }
 
-/*
- * Выделяет следующий публичный порт из настроенного диапазона.
- */
-static int
-nat_fo_reserve_public_port (u16 *port)
+static_always_inline void
+nat_fo_decode_session_ref (u64 value, u32 *session_index, u32 *generation)
 {
-  nat_fo_main_t *nm = &nat_fo_main;
-  u16 candidate;
-
-  if (nm->public_port_start == 0 || nm->public_port_end == 0 ||
-      nm->public_port_start > nm->public_port_end)
-    return -1;
-
-  clib_spinlock_lock (&nm->port_lock);
-
-  candidate = nm->next_port;
-  if (candidate < nm->public_port_start || candidate > nm->public_port_end)
-    candidate = nm->public_port_start;
-
-  *port = candidate;
-  candidate++;
-  if (candidate > nm->public_port_end)
-    candidate = nm->public_port_start;
-  nm->next_port = candidate;
-  if (nm->shm_header)
-    nm->shm_header->next_port = candidate;
-
-  clib_spinlock_unlock (&nm->port_lock);
-  return 0;
+  nat_fo_decode_session_value (value, session_index, generation);
 }
 
 /*
- * Достает валидную сессию из pool по значению, хранящемуся в bihash.
+ * Проверяет ссылку из hash-таблицы после взятия stripe lock конкретной сессии.
  */
 static nat_fo_session_t *
-nat_fo_get_session_by_value_locked (u64 value, u32 *session_index)
+nat_fo_get_session_by_ref_locked (u32 session_index, u32 generation)
 {
   nat_fo_main_t *nm = &nat_fo_main;
   nat_fo_session_t *session;
-  u32 index;
-  u32 generation;
 
-  nat_fo_decode_session_value (value, &index, &generation);
-  if (index >= vec_len (nm->sessions))
+  if (session_index >= vec_len (nm->sessions))
     return 0;
-  if (pool_is_free_index (nm->sessions, index))
+  if (session_index >= vec_len (nm->session_in_use) ||
+      !nm->session_in_use[session_index])
+    return 0;
+  if (session_index >= vec_len (nm->session_generations) ||
+      nm->session_generations[session_index] != generation)
     return 0;
 
-  session = pool_elt_at_index (nm->sessions, index);
+  session = pool_elt_at_index (nm->sessions, session_index);
   if (session->generation != generation)
     return 0;
-
-  if (session_index)
-    *session_index = index;
   return session;
+}
+
+static nat_fo_session_t *
+nat_fo_get_session_by_index_locked (u32 session_index)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  nat_fo_session_t *session;
+
+  if (session_index >= vec_len (nm->sessions))
+    return 0;
+  if (session_index >= vec_len (nm->session_in_use) ||
+      !nm->session_in_use[session_index])
+    return 0;
+
+  session = pool_elt_at_index (nm->sessions, session_index);
+  return session;
+}
+
+static_always_inline int
+nat_fo_pool_get_session (nat_fo_session_t **session, u32 *session_index)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+
+  clib_spinlock_lock (&nm->pool_alloc_lock);
+  pool_get_zero (nm->sessions, *session);
+  *session_index = *session - nm->sessions;
+  clib_spinlock_unlock (&nm->pool_alloc_lock);
+  return 0;
+}
+
+static_always_inline void
+nat_fo_pool_put_session (u32 session_index)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+
+  clib_spinlock_lock (&nm->pool_alloc_lock);
+  if (session_index < vec_len (nm->sessions) &&
+      !pool_is_free_index (nm->sessions, session_index))
+    pool_put_index (nm->sessions, session_index);
+  clib_spinlock_unlock (&nm->pool_alloc_lock);
+}
+
+static_always_inline void
+nat_fo_pool_foreach_index_copy (u32 **session_indices)
+{
+  nat_fo_main_t *nm = &nat_fo_main;
+  u32 session_index;
+
+  clib_spinlock_lock (&nm->pool_alloc_lock);
+  pool_foreach_index (session_index, nm->sessions)
+    vec_add1 (*session_indices, session_index);
+  clib_spinlock_unlock (&nm->pool_alloc_lock);
 }
 
 /*
@@ -450,8 +520,8 @@ nat_fo_install_runtime_session_from_shm_locked (u32 shm_index, f64 now,
   remaining_seconds =
     (f64) (shm_session->expire_at_ns - now_ns) / (f64) NAT_FO_NSEC_PER_SEC;
 
-  pool_get_zero (nm->sessions, session);
-  session_index = session - nm->sessions;
+  nat_fo_pool_get_session (&session, &session_index);
+  nat_fo_session_lock (session_index);
 
   session->proto = shm_session->proto;
   session->internal_ip = shm_session->internal_ip;
@@ -465,9 +535,11 @@ nat_fo_install_runtime_session_from_shm_locked (u32 shm_index, f64 now,
   session->timer_id = (u8) (session->generation & NAT_FO_TIMER_ID_MASK);
   nat_fo_session_calc_csum_deltas (session);
   session->exp_time = now + remaining_seconds;
+  clib_spinlock_lock (&nm->timer_lock);
   session->timer_handle = TW (tw_timer_start) (
     &nm->timer_wheel, session_index, session->timer_id,
     nat_fo_timer_interval_ticks (remaining_seconds));
+  clib_spinlock_unlock (&nm->timer_lock);
 
   nat_fo_fill_in2out_key_from_session (session, &in2out_key);
   nat_fo_fill_out2in_key_from_session (session, &out2in_key);
@@ -476,6 +548,10 @@ nat_fo_install_runtime_session_from_shm_locked (u32 shm_index, f64 now,
   encoded_value = nat_fo_encode_session_value (session_index, session->generation);
   in2out_kv.value = encoded_value;
   out2in_kv.value = encoded_value;
+  nm->session_generations[session_index] = session->generation;
+  CLIB_MEMORY_STORE_BARRIER ();
+  nm->session_in_use[session_index] = 1;
+  session->in_use = 1;
 
   rv_in = clib_bihash_add_del_24_8 (&nm->in2out, &in2out_kv, 1);
   rv_out = clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 1);
@@ -486,12 +562,18 @@ nat_fo_install_runtime_session_from_shm_locked (u32 shm_index, f64 now,
       if (!rv_out)
 	(void) clib_bihash_add_del_24_8 (&nm->out2in, &out2in_kv, 0);
       nat_fo_session_stop_timer_locked (session);
-      pool_put_index (nm->sessions, session_index);
+      session->in_use = 0;
+      session->generation = 0;
+      nm->session_in_use[session_index] = 0;
+      nm->session_generations[session_index] = 0;
+      nat_fo_pool_put_session (session_index);
+      nat_fo_session_unlock (session_index);
       return -1;
     }
 
   if (session_result)
     *session_result = session;
+  nat_fo_session_unlock (session_index);
   return 0;
 }
 
@@ -508,12 +590,9 @@ nat_fo_session_delete_by_index_locked (u32 session_index, int stop_timer)
   clib_bihash_kv_24_8_t in2out_kv;
   clib_bihash_kv_24_8_t out2in_kv;
 
-  if (session_index >= vec_len (nm->sessions))
+  session = nat_fo_get_session_by_index_locked (session_index);
+  if (!session)
     return;
-  if (pool_is_free_index (nm->sessions, session_index))
-    return;
-
-  session = pool_elt_at_index (nm->sessions, session_index);
   nat_fo_fill_in2out_key_from_session (session, &in2out_key);
   nat_fo_fill_out2in_key_from_session (session, &out2in_key);
   nat_fo_build_in2out_kv (&in2out_key, &in2out_kv);
@@ -528,7 +607,11 @@ nat_fo_session_delete_by_index_locked (u32 session_index, int stop_timer)
     session->timer_handle = NAT_FO_INVALID_TIMER_HANDLE;
 
   nat_fo_shm_delete_session_locked (session->shm_index);
-  pool_put_index (nm->sessions, session_index);
+  session->in_use = 0;
+  session->generation = 0;
+  nm->session_in_use[session_index] = 0;
+  nm->session_generations[session_index] = 0;
+  nat_fo_pool_put_session (session_index);
 }
 
 /*
@@ -544,18 +627,22 @@ nat_fo_delete_sessions_vector_locked (u32 *session_indices, int stop_timers)
 }
 
 /*
- * Очищает runtime-сессии и durable shm под уже взятым session_lock.
+ * Очищает runtime-сессии и durable shm под create_lock и всеми session locks.
  */
 static void
 nat_fo_clear_sessions_locked (void)
 {
   nat_fo_main_t *nm = &nat_fo_main;
   u32 *session_indices = 0;
-  u32 session_index;
 
-  pool_foreach_index (session_index, nm->sessions)
-    vec_add1 (session_indices, session_index);
+  nat_fo_pool_foreach_index_copy (&session_indices);
   nat_fo_delete_sessions_vector_locked (session_indices, 1);
+  if (nm->session_in_use)
+    clib_memset (nm->session_in_use, 0, vec_len (nm->session_in_use));
+  if (nm->session_generations)
+    clib_memset (nm->session_generations, 0,
+		 vec_len (nm->session_generations) *
+		   sizeof (nm->session_generations[0]));
   if (nm->shm_sessions)
     clib_memset (nm->shm_sessions, 0,
 		 NAT_FO_SHM_MAX_SESSIONS * sizeof (nm->shm_sessions[0]));
@@ -563,9 +650,7 @@ nat_fo_clear_sessions_locked (void)
     {
       nm->shm_header->recovered_sessions = 0;
       nm->shm_header->expired_sessions = 0;
-      nm->shm_header->next_port = nm->public_port_start;
     }
-  nm->next_port = nm->public_port_start;
   vec_free (session_indices);
 }
 
@@ -583,21 +668,25 @@ nat_fo_lookup_outbound_locked (f64 now, const nat_fo_in2out_key_t *key,
   clib_bihash_kv_24_8_t value_kv;
   nat_fo_session_t *session;
   u32 session_index;
+  u32 generation;
 
   nat_fo_build_in2out_kv (key, &search_kv);
   if (clib_bihash_search_24_8 (&nm->in2out, &search_kv, &value_kv))
     return -1;
 
-  session = nat_fo_get_session_by_value_locked (value_kv.value, &session_index);
+  nat_fo_decode_session_ref (value_kv.value, &session_index, &generation);
+  nat_fo_session_lock (session_index);
+  session = nat_fo_get_session_by_ref_locked (session_index, generation);
   if (!session)
     {
-      (void) clib_bihash_add_del_24_8 (&nm->in2out, &search_kv, 0);
+      nat_fo_session_unlock (session_index);
       return -1;
     }
 
   if (session->exp_time <= now)
     {
       nat_fo_session_delete_by_index_locked (session_index, 1);
+      nat_fo_session_unlock (session_index);
       return -1;
     }
 
@@ -606,6 +695,7 @@ nat_fo_lookup_outbound_locked (f64 now, const nat_fo_in2out_key_t *key,
   *public_port = session->public_port;
   *l3_csum_delta = session->l3_csum_delta_i2o;
   *l4_csum_delta = session->l4_csum_delta_i2o;
+  nat_fo_session_unlock (session_index);
   return 0;
 }
 
@@ -620,24 +710,29 @@ nat_fo_out2in_candidate_busy_locked (f64 now, const nat_fo_out2in_key_t *key)
   clib_bihash_kv_24_8_t value_kv;
   nat_fo_session_t *session;
   u32 session_index;
+  u32 generation;
 
   nat_fo_build_out2in_kv (key, &search_kv);
   if (clib_bihash_search_24_8 (&nm->out2in, &search_kv, &value_kv))
     return 0;
 
-  session = nat_fo_get_session_by_value_locked (value_kv.value, &session_index);
+  nat_fo_decode_session_ref (value_kv.value, &session_index, &generation);
+  nat_fo_session_lock (session_index);
+  session = nat_fo_get_session_by_ref_locked (session_index, generation);
   if (!session)
     {
-      (void) clib_bihash_add_del_24_8 (&nm->out2in, &search_kv, 0);
+      nat_fo_session_unlock (session_index);
       return 0;
     }
 
   if (session->exp_time <= now)
     {
       nat_fo_session_delete_by_index_locked (session_index, 1);
+      nat_fo_session_unlock (session_index);
       return 0;
     }
 
+  nat_fo_session_unlock (session_index);
   return 1;
 }
 
@@ -684,7 +779,6 @@ nat_fo_shm_init (void)
       header->version = NAT_FO_SHM_VERSION;
       header->max_sessions = NAT_FO_SHM_MAX_SESSIONS;
       header->next_session_generation = nm->next_session_generation;
-      header->next_port = nm->next_port;
       header->recovered_sessions = 0;
       header->expired_sessions = 0;
     }
@@ -693,12 +787,6 @@ nat_fo_shm_init (void)
       nm->next_session_generation = header->next_session_generation;
       if (nm->next_session_generation == 0)
 	nm->next_session_generation = 1;
-      if (header->next_port >= nm->public_port_start &&
-	  header->next_port <= nm->public_port_end)
-	nm->next_port = header->next_port;
-      else
-	nm->next_port = nm->public_port_start;
-      header->next_port = nm->next_port;
       header->next_session_generation = nm->next_session_generation;
     }
 
@@ -724,7 +812,6 @@ nat_fo_recover_sessions_from_shm (vlib_main_t *vm)
   now = vlib_time_now (vm);
   now_ns = nat_fo_monotonic_time_ns ();
 
-  clib_spinlock_lock (&nm->session_lock);
   for (i = 0; i < NAT_FO_SHM_MAX_SESSIONS; i++)
     {
       nat_fo_shm_session_t *shm_session = &nm->shm_sessions[i];
@@ -748,8 +835,6 @@ nat_fo_recover_sessions_from_shm (vlib_main_t *vm)
 
       recovered++;
     }
-  clib_spinlock_unlock (&nm->session_lock);
-
   nm->shm_header->recovered_sessions = recovered;
   nm->shm_header->expired_sessions = expired;
   return 0;
@@ -773,77 +858,80 @@ nat_fo_get_or_create_outbound (f64 now, u8 proto, ip4_address_t internal_ip,
     .remote_ip = remote_ip,
     .remote_port = remote_port,
   };
-  u32 attempts;
-  u32 max_attempts;
+  nat_fo_out2in_key_t out2in_key;
+  nat_fo_session_t *session;
+  ip4_address_t selected_public_ip;
+  u32 generation;
+  u32 shm_index;
+  u16 selected_public_port;
+  u64 expire_at_ns;
 
-  if (!nm->public_addr_set)
-    return -1;
+  if (!nat_fo_lookup_outbound_locked (now, &in2out_key, public_ip, public_port,
+				      l3_csum_delta, l4_csum_delta))
+    return 0;
 
-  clib_spinlock_lock (&nm->session_lock);
+  clib_spinlock_lock (&nm->create_lock);
 
   if (!nat_fo_lookup_outbound_locked (now, &in2out_key, public_ip, public_port,
 				      l3_csum_delta, l4_csum_delta))
     {
-      clib_spinlock_unlock (&nm->session_lock);
+      clib_spinlock_unlock (&nm->create_lock);
       return 0;
     }
 
-  max_attempts = (u32) nm->public_port_end - nm->public_port_start + 1;
-  for (attempts = 0; attempts < max_attempts; attempts++)
+  if (nat_fo_alloc_outbound_translation (&in2out_key, &selected_public_ip,
+					 &selected_public_port))
     {
-      nat_fo_out2in_key_t out2in_key;
-      nat_fo_session_t *session;
-      u32 generation;
-      u32 shm_index;
-      u16 selected_public_port;
-      u64 expire_at_ns;
-
-      if (nat_fo_reserve_public_port (&selected_public_port))
-	continue;
-
-      out2in_key.proto = proto;
-      out2in_key.public_ip = nm->public_addr;
-      out2in_key.public_port = selected_public_port;
-      out2in_key.remote_ip = remote_ip;
-      out2in_key.remote_port = remote_port;
-
-      if (nat_fo_out2in_candidate_busy_locked (now, &out2in_key))
-	continue;
-
-      shm_index = nat_fo_shm_alloc_session_slot_locked ();
-      if (shm_index == NAT_FO_INVALID_SHM_INDEX)
-	break;
-
-      generation = ++nm->next_session_generation;
-      if (generation == 0)
-	generation = ++nm->next_session_generation;
-      if (nm->shm_header)
-	nm->shm_header->next_session_generation = nm->next_session_generation;
-
-      expire_at_ns = nat_fo_monotonic_time_ns () +
-		     ((u64) NAT_FO_TTL * NAT_FO_NSEC_PER_SEC);
-      nat_fo_shm_write_session_locked (shm_index, proto, internal_ip,
-				       internal_port, nm->public_addr,
-				       selected_public_port, remote_ip,
-				       remote_port, generation, expire_at_ns);
-
-      if (nat_fo_install_runtime_session_from_shm_locked (shm_index, now,
-						  &session))
-	{
-	  nat_fo_shm_delete_session_locked (shm_index);
-	  continue;
-	}
-
-      *public_ip = session->public_ip;
-      *public_port = session->public_port;
-      *l3_csum_delta = session->l3_csum_delta_i2o;
-      *l4_csum_delta = session->l4_csum_delta_i2o;
-      clib_spinlock_unlock (&nm->session_lock);
-      return 0;
+      clib_spinlock_unlock (&nm->create_lock);
+      return -1;
     }
 
-  clib_spinlock_unlock (&nm->session_lock);
-  return -1;
+  out2in_key.proto = proto;
+  out2in_key.public_ip = selected_public_ip;
+  out2in_key.public_port = selected_public_port;
+  out2in_key.remote_ip = remote_ip;
+  out2in_key.remote_port = remote_port;
+
+  if (nat_fo_out2in_candidate_busy_locked (now, &out2in_key))
+    {
+      clib_spinlock_unlock (&nm->create_lock);
+      return -1;
+    }
+
+  shm_index = nat_fo_shm_alloc_session_slot_locked ();
+  if (shm_index == NAT_FO_INVALID_SHM_INDEX)
+    {
+      clib_spinlock_unlock (&nm->create_lock);
+      return -1;
+    }
+
+  generation = ++nm->next_session_generation;
+  if (generation == 0)
+    generation = ++nm->next_session_generation;
+  if (nm->shm_header)
+    nm->shm_header->next_session_generation = nm->next_session_generation;
+
+  expire_at_ns = nat_fo_monotonic_time_ns () +
+		 ((u64) NAT_FO_TTL * NAT_FO_NSEC_PER_SEC);
+  nat_fo_shm_write_session_locked (shm_index, proto, internal_ip,
+				   internal_port, selected_public_ip,
+				   selected_public_port, remote_ip,
+				   remote_port, generation, expire_at_ns);
+
+  if (nat_fo_install_runtime_session_from_shm_locked (shm_index, now,
+					      &session))
+    {
+      nat_fo_shm_delete_session_locked (shm_index);
+      clib_spinlock_unlock (&nm->create_lock);
+      return -1;
+    }
+
+  *public_ip = session->public_ip;
+  *public_port = session->public_port;
+  *l3_csum_delta = session->l3_csum_delta_i2o;
+  *l4_csum_delta = session->l4_csum_delta_i2o;
+  clib_spinlock_unlock (&nm->create_lock);
+  return 0;
 }
 
 /*
@@ -868,28 +956,25 @@ nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
   clib_bihash_kv_24_8_t value_kv;
   nat_fo_session_t *session;
   u32 session_index;
-
-  clib_spinlock_lock (&nm->session_lock);
+  u32 generation;
 
   nat_fo_build_out2in_kv (&out2in_key, &search_kv);
   if (clib_bihash_search_24_8 (&nm->out2in, &search_kv, &value_kv))
-    {
-      clib_spinlock_unlock (&nm->session_lock);
-      return -1;
-    }
+    return -1;
 
-  session = nat_fo_get_session_by_value_locked (value_kv.value, &session_index);
+  nat_fo_decode_session_ref (value_kv.value, &session_index, &generation);
+  nat_fo_session_lock (session_index);
+  session = nat_fo_get_session_by_ref_locked (session_index, generation);
   if (!session)
     {
-      (void) clib_bihash_add_del_24_8 (&nm->out2in, &search_kv, 0);
-      clib_spinlock_unlock (&nm->session_lock);
+      nat_fo_session_unlock (session_index);
       return -1;
     }
 
   if (session->exp_time <= now)
     {
       nat_fo_session_delete_by_index_locked (session_index, 1);
-      clib_spinlock_unlock (&nm->session_lock);
+      nat_fo_session_unlock (session_index);
       return -1;
     }
 
@@ -898,7 +983,7 @@ nat_fo_lookup_inbound (f64 now, u8 proto, ip4_address_t public_ip,
   *internal_port = session->internal_port;
   *l3_csum_delta = session->l3_csum_delta_o2i;
   *l4_csum_delta = session->l4_csum_delta_o2i;
-  clib_spinlock_unlock (&nm->session_lock);
+  nat_fo_session_unlock (session_index);
   return 0;
 }
 
@@ -910,9 +995,11 @@ nat_fo_clear_sessions (void)
 {
   nat_fo_main_t *nm = &nat_fo_main;
 
-  clib_spinlock_lock (&nm->session_lock);
+  clib_spinlock_lock (&nm->create_lock);
+  nat_fo_lock_all_sessions ();
   nat_fo_clear_sessions_locked ();
-  clib_spinlock_unlock (&nm->session_lock);
+  nat_fo_unlock_all_sessions ();
+  clib_spinlock_unlock (&nm->create_lock);
 
   return 0;
 }
@@ -927,7 +1014,8 @@ nat_fo_shm_recreate (void)
   clib_error_t *err;
   int rv;
 
-  clib_spinlock_lock (&nm->session_lock);
+  clib_spinlock_lock (&nm->create_lock);
+  nat_fo_lock_all_sessions ();
   nat_fo_clear_sessions_locked ();
   if (nm->shm_header)
     munmap (nm->shm_header, nat_fo_shm_size ());
@@ -940,12 +1028,14 @@ nat_fo_shm_recreate (void)
   rv = shm_unlink (NAT_FO_SHM_PATH);
   if (rv < 0 && errno != ENOENT)
     {
-      clib_spinlock_unlock (&nm->session_lock);
+      nat_fo_unlock_all_sessions ();
+      clib_spinlock_unlock (&nm->create_lock);
       return clib_error_return_unix (0, "shm_unlink(%s)", NAT_FO_SHM_PATH);
     }
 
   err = nat_fo_shm_init ();
-  clib_spinlock_unlock (&nm->session_lock);
+  nat_fo_unlock_all_sessions ();
+  clib_spinlock_unlock (&nm->create_lock);
   return err;
 }
 
@@ -960,14 +1050,16 @@ nat_fo_get_stats (nat_fo_stats_t *stats)
   f64 now = vlib_time_now (nm->vlib_main);
 
   clib_memset (stats, 0, sizeof (*stats));
-  clib_spinlock_lock (&nm->session_lock);
+  clib_spinlock_lock (&nm->create_lock);
+  nat_fo_lock_all_sessions ();
   pool_foreach (session, nm->sessions)
     {
       stats->total_entries++;
       if (session->exp_time > now)
 	stats->live_sessions++;
     }
-  clib_spinlock_unlock (&nm->session_lock);
+  nat_fo_unlock_all_sessions ();
+  clib_spinlock_unlock (&nm->create_lock);
 }
 
 /*
@@ -976,17 +1068,13 @@ nat_fo_get_stats (nat_fo_stats_t *stats)
 static void
 nat_fo_process_expired_timer_locked (u32 event, f64 now)
 {
-  nat_fo_main_t *nm = &nat_fo_main;
   nat_fo_session_t *session;
   u32 session_index = event & NAT_FO_TIMER_POOL_MASK;
   u8 timer_id = (u8) (event >> (32 - NAT_FO_TIMER_ID_BITS));
 
-  if (session_index >= vec_len (nm->sessions))
+  session = nat_fo_get_session_by_index_locked (session_index);
+  if (!session)
     return;
-  if (pool_is_free_index (nm->sessions, session_index))
-    return;
-
-  session = pool_elt_at_index (nm->sessions, session_index);
   if (session->timer_id != timer_id)
     return;
   if (session->exp_time > now)
@@ -1018,16 +1106,21 @@ nat_fo_timer_process (vlib_main_t *vm, vlib_node_runtime_t *rt,
       (void) vlib_process_get_events (vm, 0);
 
       now = vlib_time_now (vm);
-      clib_spinlock_lock (&nm->session_lock);
+      clib_spinlock_lock (&nm->timer_lock);
       expired =
 	TW (tw_timer_expire_timers_vec) (&nm->timer_wheel, now, expired);
+      clib_spinlock_unlock (&nm->timer_lock);
       if (expired)
 	{
 	  vec_foreach (event, expired)
-	    nat_fo_process_expired_timer_locked (*event, now);
+	    {
+	      u32 session_index = *event & NAT_FO_TIMER_POOL_MASK;
+	      nat_fo_session_lock (session_index);
+	      nat_fo_process_expired_timer_locked (*event, now);
+	      nat_fo_session_unlock (session_index);
+	    }
 	  vec_set_len (expired, 0);
 	}
-      clib_spinlock_unlock (&nm->session_lock);
     }
 
   return 0;
@@ -1050,6 +1143,11 @@ nat_fo_session_subsystem_init (vlib_main_t *vm)
 			 NAT_FO_BIHASH_MEMORY);
   clib_bihash_init_24_8 (&nm->out2in, "nat_fo-out2in", NAT_FO_OUT2IN_BUCKETS,
 			 NAT_FO_BIHASH_MEMORY);
+
+  pool_alloc (nm->sessions, NAT_FO_SHM_MAX_SESSIONS);
+  vec_validate_init_empty (nm->session_in_use, NAT_FO_SHM_MAX_SESSIONS - 1, 0);
+  vec_validate_init_empty (nm->session_generations,
+			   NAT_FO_SHM_MAX_SESSIONS - 1, 0);
 
   TW (tw_timer_wheel_init) (&nm->timer_wheel, 0, 1.0, ~0);
   nm->timer_wheel.last_run_time = vlib_time_now (vm);

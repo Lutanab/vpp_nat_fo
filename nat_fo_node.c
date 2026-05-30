@@ -26,12 +26,6 @@ static char *nat_fo_error_strings[] = {
   [NAT_FO_ERROR_UNSUPPORTED_PROTO] = "unsupported L4 protocol",
 };
 
-typedef enum
-{
-  NAT_FO_DIRECTION_IN2OUT = 0,
-  NAT_FO_DIRECTION_OUT2IN = 1,
-} nat_fo_direction_t;
-
 /*
  * Извлекает L4-порты из IPv4-пакета и валидирует минимальные границы заголовков.
  */
@@ -126,11 +120,11 @@ nat_fo_fix_checksums (vlib_buffer_t *b, ip4_header_t *ip4, u16 old_udp_checksum,
 }
 
 /*
- * Обрабатывает пачку пакетов в выбранном направлении NAT и передает их дальше по графу.
+ * Обрабатывает пачку пакетов для направления inside-to-outside.
  */
 static_always_inline uword
-nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
-	       nat_fo_direction_t direction)
+nat_fo_in2out_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+		      vlib_frame_t *frame)
 {
   u32 *from = vlib_frame_vector_args (frame);
   u32 n_left = frame->n_vectors;
@@ -179,42 +173,106 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 	  goto next_packet;
 	}
 
-      if (direction == NAT_FO_DIRECTION_IN2OUT)
+      /* Проверяем/создаем сессию в таблице in2out и получаем трансляцию. */
+      rv = nat_fo_get_or_create_outbound (
+	now, ip4->protocol, ip4->src_address, clib_net_to_host_u16 (*src_port),
+	ip4->dst_address, clib_net_to_host_u16 (*dst_port), &translated_ip,
+	&translated_port, &l3_csum_delta, &l4_csum_delta);
+      if (PREDICT_FALSE (rv))
 	{
-	  rv = nat_fo_get_or_create_outbound (
-	    now, ip4->protocol, ip4->src_address,
-	    clib_net_to_host_u16 (*src_port), ip4->dst_address,
-	    clib_net_to_host_u16 (*dst_port), &translated_ip, &translated_port,
-	    &l3_csum_delta, &l4_csum_delta);
-	  if (PREDICT_FALSE (rv))
-	    {
-	      b[0]->error = node->errors[NAT_FO_ERROR_MISS];
-	      next[0] = NAT_FO_NEXT_DROP;
-	      goto next_packet;
-	    }
-
-	  ip4->src_address = translated_ip;
-	  *src_port = clib_host_to_net_u16 (translated_port);
+	  /* Если не нашли/не смогли создать запись - дропаем пакет. */
+	  b[0]->error = node->errors[NAT_FO_ERROR_MISS];
+	  next[0] = NAT_FO_NEXT_DROP;
+	  goto next_packet;
 	}
-      else
+
+      /* Переписываем source-адрес и source-порт в in2out направлении. */
+      ip4->src_address = translated_ip;
+      *src_port = clib_host_to_net_u16 (translated_port);
+
+      nat_fo_fix_checksums (b[0], ip4, old_udp_checksum, l3_csum_delta,
+			    l4_csum_delta);
+
+    next_packet:
+      b++;
+      next++;
+      n_left--;
+    }
+
+  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
+  return frame->n_vectors;
+}
+
+/*
+ * Обрабатывает пачку пакетов для направления outside-to-inside.
+ */
+static_always_inline uword
+nat_fo_out2in_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
+		      vlib_frame_t *frame)
+{
+  u32 *from = vlib_frame_vector_args (frame);
+  u32 n_left = frame->n_vectors;
+  u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
+  f64 now = vlib_time_now (vm);
+
+  vlib_get_buffers (vm, from, bufs, n_left);
+
+  while (n_left > 0)
+    {
+      ip4_header_t *ip4;
+      u32 ip4_offset = 0;
+      u16 *src_port;
+      u16 *dst_port;
+      u16 old_udp_checksum;
+      ip4_address_t translated_ip;
+      u16 translated_port;
+      ip_csum_t l3_csum_delta;
+      ip_csum_t l4_csum_delta;
+      int rv;
+
+      vnet_feature_next_u16 (next, b[0]);
+
+      if (PREDICT_FALSE (b[0]->current_length < (ip4_offset + sizeof (*ip4))))
 	{
-	  rv =
-	    nat_fo_lookup_inbound (now, ip4->protocol, ip4->dst_address,
-				   clib_net_to_host_u16 (*dst_port),
-				   ip4->src_address,
-				   clib_net_to_host_u16 (*src_port),
-				   &translated_ip, &translated_port,
-				   &l3_csum_delta, &l4_csum_delta);
-	  if (PREDICT_FALSE (rv))
-	    {
-	      b[0]->error = node->errors[NAT_FO_ERROR_MISS];
-	      next[0] = NAT_FO_NEXT_DROP;
-	      goto next_packet;
-	    }
-
-	  ip4->dst_address = translated_ip;
-	  *dst_port = clib_host_to_net_u16 (translated_port);
+	  b[0]->error = node->errors[NAT_FO_ERROR_MALFORMED];
+	  next[0] = NAT_FO_NEXT_DROP;
+	  goto next_packet;
 	}
+      ip4 = (ip4_header_t *) (((u8 *) vlib_buffer_get_current (b[0])) +
+			      ip4_offset);
+
+      rv = nat_fo_get_l4_ports (vm, b[0], ip4, ip4_offset, &src_port,
+				&dst_port, &old_udp_checksum);
+      if (PREDICT_FALSE (rv < 0))
+	{
+	  b[0]->error = node->errors[NAT_FO_ERROR_MALFORMED];
+	  next[0] = NAT_FO_NEXT_DROP;
+	  goto next_packet;
+	}
+      if (PREDICT_FALSE (rv > 0))
+	{
+	  b[0]->error = node->errors[NAT_FO_ERROR_UNSUPPORTED_PROTO];
+	  next[0] = NAT_FO_NEXT_DROP;
+	  goto next_packet;
+	}
+
+      /* Проверяем таблицу out2in и ищем inbound-сессию для обратной трансляции. */
+      rv = nat_fo_lookup_inbound (
+	now, ip4->protocol, ip4->dst_address, clib_net_to_host_u16 (*dst_port),
+	ip4->src_address, clib_net_to_host_u16 (*src_port), &translated_ip,
+	&translated_port, &l3_csum_delta, &l4_csum_delta);
+      if (PREDICT_FALSE (rv))
+	{
+	  /* Если сессия не найдена (или устарела) - дропаем пакет. */
+	  b[0]->error = node->errors[NAT_FO_ERROR_MISS];
+	  next[0] = NAT_FO_NEXT_DROP;
+	  goto next_packet;
+	}
+
+      /* Переписываем destination-адрес и destination-порт в out2in направлении. */
+      ip4->dst_address = translated_ip;
+      *dst_port = clib_host_to_net_u16 (translated_port);
 
       nat_fo_fix_checksums (b[0], ip4, old_udp_checksum, l3_csum_delta,
 			    l4_csum_delta);
@@ -235,7 +293,7 @@ nat_fo_inline (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame,
 VLIB_NODE_FN (nat_fo_in2out_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return nat_fo_inline (vm, node, frame, NAT_FO_DIRECTION_IN2OUT);
+  return nat_fo_in2out_inline (vm, node, frame);
 }
 
 /*
@@ -244,7 +302,7 @@ VLIB_NODE_FN (nat_fo_in2out_node)
 VLIB_NODE_FN (nat_fo_out2in_node)
 (vlib_main_t *vm, vlib_node_runtime_t *node, vlib_frame_t *frame)
 {
-  return nat_fo_inline (vm, node, frame, NAT_FO_DIRECTION_OUT2IN);
+  return nat_fo_out2in_inline (vm, node, frame);
 }
 
 VLIB_REGISTER_NODE (nat_fo_in2out_node) = {

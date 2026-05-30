@@ -21,11 +21,12 @@ nat_fo_init (vlib_main_t *vm)
   nm->vlib_main = vm;
   nm->vnet_main = vnet_get_main ();
 
-  clib_spinlock_init (&nm->session_lock);
-  clib_spinlock_init (&nm->port_lock);
-  nm->public_port_start = NAT_FO_DEFAULT_PORT_START;
-  nm->public_port_end = NAT_FO_DEFAULT_PORT_END;
-  nm->next_port = NAT_FO_DEFAULT_PORT_START;
+  vec_validate (nm->session_locks, NAT_FO_SESSION_LOCK_BUCKETS - 1);
+  for (u32 i = 0; i < NAT_FO_SESSION_LOCK_BUCKETS; i++)
+    clib_spinlock_init (&nm->session_locks[i]);
+  clib_spinlock_init (&nm->create_lock);
+  clib_spinlock_init (&nm->pool_alloc_lock);
+  clib_spinlock_init (&nm->timer_lock);
   nm->next_session_generation = 1;
   nm->shm_fd = -1;
 
