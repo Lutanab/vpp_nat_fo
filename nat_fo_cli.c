@@ -88,6 +88,8 @@ nat_fo_interface_command_fn (vlib_main_t *vm, unformat_input_t *input,
 	is_outside = 1;
       else if (unformat (input, "disable"))
 	enable = 0;
+      else if (unformat (input, "sw_if_index %u", &sw_if_index))
+	;
       else if (unformat (input, "%U", unformat_vnet_sw_interface, nm->vnet_main,
 			 &sw_if_index))
 	;
@@ -98,7 +100,8 @@ nat_fo_interface_command_fn (vlib_main_t *vm, unformat_input_t *input,
   if (sw_if_index == ~0 || (is_inside == 0 && is_outside == 0) ||
       (is_inside && is_outside))
     return clib_error_return (
-      0, "usage: nat_fo interface <inside|outside> <if-name> [disable]");
+      0,
+      "usage: nat_fo interface <inside|outside> <if-name|sw_if_index N> [disable]");
 
   if (is_inside)
     return nat_fo_set_inside_interface (sw_if_index, enable);
@@ -107,7 +110,8 @@ nat_fo_interface_command_fn (vlib_main_t *vm, unformat_input_t *input,
 
 VLIB_CLI_COMMAND (nat_fo_interface_command, static) = {
   .path = "nat_fo interface",
-  .short_help = "nat_fo interface <inside|outside> <if-name> [disable]",
+  .short_help =
+    "nat_fo interface <inside|outside> <if-name|sw_if_index N> [disable]",
   .function = nat_fo_interface_command_fn,
 };
 
@@ -148,6 +152,61 @@ VLIB_CLI_COMMAND (nat_fo_shm_command, static) = {
   .function = nat_fo_shm_command_fn,
 };
 
+static void
+nat_fo_ha_show_status (vlib_main_t *vm)
+{
+  nat_fo_ha_status_t status;
+
+  nat_fo_ha_get_status (&status);
+  vlib_cli_output (vm, "nat_fo ha role: %s",
+		   nat_fo_ha_role_name (status.role));
+  vlib_cli_output (vm, "nat_fo ha local-pid: %u", status.local_pid);
+  vlib_cli_output (vm, "nat_fo ha local-owner-epoch: %llu",
+		   (unsigned long long) status.local_owner_epoch);
+  vlib_cli_output (vm, "nat_fo ha shm-owner-pid: %u", status.owner_pid);
+  vlib_cli_output (vm, "nat_fo ha shm-owner-epoch: %llu",
+		   (unsigned long long) status.owner_epoch);
+  vlib_cli_output (vm, "nat_fo ha shm-owner-alive: %s",
+		   status.owner_alive ? "yes" : "no");
+  vlib_cli_output (vm, "nat_fo ha shm-owner-heartbeat-ns: %llu",
+		   (unsigned long long) status.owner_heartbeat_ns);
+  vlib_cli_output (vm, "nat_fo ha sessions: local-live=%u local-total=%u shm=%u",
+		   status.local_stats.live_sessions,
+		   status.local_stats.total_entries, status.shm_sessions);
+}
+
+static clib_error_t *
+nat_fo_ha_command_fn (vlib_main_t *vm, unformat_input_t *input,
+		      vlib_cli_command_t *cmd)
+{
+  CLIB_UNUSED (vlib_cli_command_t * _) = cmd;
+  clib_error_t *err;
+
+  if (unformat (input, "status"))
+    {
+      nat_fo_ha_show_status (vm);
+      return 0;
+    }
+  if (unformat (input, "standby"))
+    return nat_fo_ha_standby ();
+  if (unformat (input, "takeover"))
+    {
+      err = nat_fo_ha_takeover (vm);
+      if (err)
+	return err;
+      nat_fo_ha_show_status (vm);
+      return 0;
+    }
+
+  return clib_error_return (0, "usage: nat_fo ha <status|standby|takeover>");
+}
+
+VLIB_CLI_COMMAND (nat_fo_ha_command, static) = {
+  .path = "nat_fo ha",
+  .short_help = "nat_fo ha <status|standby|takeover>",
+  .function = nat_fo_ha_command_fn,
+};
+
 static clib_error_t *
 show_nat_fo_command_fn (vlib_main_t *vm, unformat_input_t *input,
 			vlib_cli_command_t *cmd)
@@ -160,6 +219,8 @@ show_nat_fo_command_fn (vlib_main_t *vm, unformat_input_t *input,
 
   nat_fo_get_stats (&stats);
 
+  vlib_cli_output (vm, "nat_fo ha role: %s",
+		   nat_fo_ha_role_name (nm->ha_role));
   vlib_cli_output (
     vm, "nat_fo public-addr: %s%U", nm->public_addr_set ? "" : "(not set) ",
     format_ip4_address, &nm->public_addr);

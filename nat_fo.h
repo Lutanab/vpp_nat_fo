@@ -31,10 +31,16 @@
 #define NAT_FO_INVALID_TIMER_HANDLE (~0u)
 #define NAT_FO_INVALID_SHM_INDEX (~0u)
 #define NAT_FO_SHM_MAGIC 0x4e464f53
-#define NAT_FO_SHM_VERSION 2
+#define NAT_FO_SHM_VERSION 3
 #define NAT_FO_SHM_PATH "/nat_fo_sessions"
 #define NAT_FO_SHM_MAX_SESSIONS 65536
 #define NAT_FO_SESSION_LOCK_BUCKETS 1024
+
+typedef enum
+{
+  NAT_FO_HA_ROLE_STANDBY = 0,
+  NAT_FO_HA_ROLE_ACTIVE = 1,
+} nat_fo_ha_role_t;
 
 typedef struct
 {
@@ -100,11 +106,12 @@ typedef struct
   u32 magic;
   u32 version;
   u32 max_sessions;
-  u32 reserved0;
   u32 next_session_generation;
   u32 recovered_sessions;
   u32 expired_sessions;
-  u32 reserved1;
+  u32 owner_pid;
+  u64 owner_epoch;
+  u64 owner_heartbeat_ns;
 } nat_fo_shm_header_t;
 
 typedef struct
@@ -112,6 +119,19 @@ typedef struct
   u32 total_entries;
   u32 live_sessions;
 } nat_fo_stats_t;
+
+typedef struct
+{
+  nat_fo_ha_role_t role;
+  u32 local_pid;
+  u32 owner_pid;
+  u64 local_owner_epoch;
+  u64 owner_epoch;
+  u64 owner_heartbeat_ns;
+  u8 owner_alive;
+  u32 shm_sessions;
+  nat_fo_stats_t local_stats;
+} nat_fo_ha_status_t;
 
 typedef struct
 {
@@ -135,10 +155,12 @@ typedef struct
   clib_spinlock_t create_lock;
   clib_spinlock_t pool_alloc_lock;
   clib_spinlock_t timer_lock;
+  nat_fo_ha_role_t ha_role;
   ip4_address_t public_addr;
   u8 public_addr_set;
   nat_fo_addr_mapping_t *addr_mappings;
   u32 next_session_generation;
+  u64 local_owner_epoch;
   u32 timer_process_node_index;
   nat_fo_shm_header_t *shm_header;
   nat_fo_shm_session_t *shm_sessions;
@@ -177,5 +199,9 @@ clib_error_t *nat_fo_set_outside_interface (u32 sw_if_index, u8 enable);
 clib_error_t *nat_fo_clear_sessions (void);
 clib_error_t *nat_fo_shm_recreate (void);
 void nat_fo_get_stats (nat_fo_stats_t *stats);
+clib_error_t *nat_fo_ha_standby (void);
+clib_error_t *nat_fo_ha_takeover (vlib_main_t *vm);
+void nat_fo_ha_get_status (nat_fo_ha_status_t *status);
+const char *nat_fo_ha_role_name (nat_fo_ha_role_t role);
 
 #endif

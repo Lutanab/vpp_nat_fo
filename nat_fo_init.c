@@ -27,7 +27,9 @@ nat_fo_init (vlib_main_t *vm)
   clib_spinlock_init (&nm->create_lock);
   clib_spinlock_init (&nm->pool_alloc_lock);
   clib_spinlock_init (&nm->timer_lock);
+  nm->ha_role = NAT_FO_HA_ROLE_STANDBY;
   nm->next_session_generation = 1;
+  nm->local_owner_epoch = 0;
   nm->shm_fd = -1;
 
   err = nat_fo_session_subsystem_init (vm);
