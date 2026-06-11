@@ -160,16 +160,6 @@ nat_fo_ha_show_status (vlib_main_t *vm)
   nat_fo_ha_get_status (&status);
   vlib_cli_output (vm, "nat_fo ha role: %s",
 		   nat_fo_ha_role_name (status.role));
-  vlib_cli_output (vm, "nat_fo ha local-pid: %u", status.local_pid);
-  vlib_cli_output (vm, "nat_fo ha local-owner-epoch: %llu",
-		   (unsigned long long) status.local_owner_epoch);
-  vlib_cli_output (vm, "nat_fo ha shm-owner-pid: %u", status.owner_pid);
-  vlib_cli_output (vm, "nat_fo ha shm-owner-epoch: %llu",
-		   (unsigned long long) status.owner_epoch);
-  vlib_cli_output (vm, "nat_fo ha shm-owner-alive: %s",
-		   status.owner_alive ? "yes" : "no");
-  vlib_cli_output (vm, "nat_fo ha shm-owner-heartbeat-ns: %llu",
-		   (unsigned long long) status.owner_heartbeat_ns);
   vlib_cli_output (vm, "nat_fo ha sessions: local-live=%u local-total=%u shm=%u",
 		   status.local_stats.live_sessions,
 		   status.local_stats.total_entries, status.shm_sessions);
@@ -220,7 +210,7 @@ show_nat_fo_command_fn (vlib_main_t *vm, unformat_input_t *input,
   nat_fo_get_stats (&stats);
 
   vlib_cli_output (vm, "nat_fo ha role: %s",
-		   nat_fo_ha_role_name (nm->ha_role));
+		   nat_fo_ha_role_name (nat_fo_ha_get_role ()));
   vlib_cli_output (
     vm, "nat_fo public-addr: %s%U", nm->public_addr_set ? "" : "(not set) ",
     format_ip4_address, &nm->public_addr);

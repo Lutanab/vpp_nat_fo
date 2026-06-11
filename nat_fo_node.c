@@ -17,6 +17,7 @@ typedef enum
   NAT_FO_ERROR_MALFORMED,
   NAT_FO_ERROR_MISS,
   NAT_FO_ERROR_UNSUPPORTED_PROTO,
+  NAT_FO_ERROR_STANDBY,
   NAT_FO_N_ERROR,
 } nat_fo_error_t;
 
@@ -24,7 +25,29 @@ static char *nat_fo_error_strings[] = {
   [NAT_FO_ERROR_MALFORMED] = "malformed packet",
   [NAT_FO_ERROR_MISS] = "session miss",
   [NAT_FO_ERROR_UNSUPPORTED_PROTO] = "unsupported L4 protocol",
+  [NAT_FO_ERROR_STANDBY] = "standby drop",
 };
+
+static_always_inline uword
+nat_fo_drop_frame (vlib_main_t *vm, vlib_node_runtime_t *node,
+		   vlib_frame_t *frame, nat_fo_error_t error)
+{
+  u32 *from = vlib_frame_vector_args (frame);
+  u32 n_left = frame->n_vectors;
+  u16 nexts[VLIB_FRAME_SIZE];
+  vlib_buffer_t *bufs[VLIB_FRAME_SIZE];
+  u32 i;
+
+  vlib_get_buffers (vm, from, bufs, n_left);
+  for (i = 0; i < n_left; i++)
+    {
+      bufs[i]->error = node->errors[error];
+      nexts[i] = NAT_FO_NEXT_DROP;
+    }
+
+  vlib_buffer_enqueue_to_next (vm, node, from, nexts, frame->n_vectors);
+  return frame->n_vectors;
+}
 
 /*
  * Извлекает L4-порты из IPv4-пакета и валидирует минимальные границы заголовков.
@@ -130,8 +153,12 @@ nat_fo_in2out_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   u32 n_left = frame->n_vectors;
   u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
-  f64 now = vlib_time_now (vm);
+  f64 now;
 
+  if (PREDICT_FALSE (!nat_fo_ha_is_active ()))
+    return nat_fo_drop_frame (vm, node, frame, NAT_FO_ERROR_STANDBY);
+
+  now = vlib_time_now (vm);
   vlib_get_buffers (vm, from, bufs, n_left);
 
   while (n_left > 0)
@@ -214,8 +241,12 @@ nat_fo_out2in_inline (vlib_main_t *vm, vlib_node_runtime_t *node,
   u32 n_left = frame->n_vectors;
   u16 nexts[VLIB_FRAME_SIZE], *next = nexts;
   vlib_buffer_t *bufs[VLIB_FRAME_SIZE], **b = bufs;
-  f64 now = vlib_time_now (vm);
+  f64 now;
 
+  if (PREDICT_FALSE (!nat_fo_ha_is_active ()))
+    return nat_fo_drop_frame (vm, node, frame, NAT_FO_ERROR_STANDBY);
+
+  now = vlib_time_now (vm);
   vlib_get_buffers (vm, from, bufs, n_left);
 
   while (n_left > 0)
